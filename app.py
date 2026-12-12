@@ -1,6 +1,11 @@
+import asyncio
 import hmac
+import json
 import os
+import re
 import time
+import urllib.error
+import urllib.request
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -16,18 +21,88 @@ API_HASH = os.environ["API_HASH"]
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 STREAM_SECRET = os.environ["STREAM_SECRET"]
 ALLOWED_CHAT_ID = os.environ.get("ALLOWED_CHAT_ID", "").strip()
+UBOX_API_URL = os.environ.get("UBOX_API_URL", "").strip().rstrip("/")
 
 CHUNK_SIZE = 512 * 1024  # 512 KiB (múltiplo exacto de 4096 bytes)
 CACHE_TTL = 900  # 15 minutos
+
+IMDB_RE = re.compile(r"(tt\d{6,10})", re.IGNORECASE)
+EPISODE_RE = re.compile(r"[ST](\d{1,2})\s*E(\d{1,3})", re.IGNORECASE)
+TIER_RE = re.compile(r"\b(free|medium|premium)\b", re.IGNORECASE)
 
 client = TelegramClient(MemorySession(), API_ID, API_HASH)
 message_cache: dict[tuple[int, int], tuple[object, float]] = {}
 
 
+def _post_ingest_sync(payload: dict) -> tuple[int, dict]:
+    url = f"{UBOX_API_URL}/api/telegram-ingest/"
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "X-Stream-Secret": STREAM_SECRET,
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=45) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+            return resp.status, body
+    except urllib.error.HTTPError as exc:
+        try:
+            body = json.loads(exc.read().decode("utf-8"))
+        except Exception:
+            body = {"ok": False, "error": f"HTTP {exc.code}"}
+        return exc.code, body
+    except Exception as exc:
+        return 500, {"ok": False, "error": str(exc)}
+
+
 @client.on(events.NewMessage)
-async def _cache_channel_updates(event):
-    # Permite que Telethon registre automáticamente el access_hash de canales nuevos
-    return None
+async def _handle_channel_updates(event):
+    # Siempre permite que Telethon registre el access_hash de canales nuevos
+    if not UBOX_API_URL:
+        return
+
+    if ALLOWED_CHAT_ID and str(event.chat_id) != ALLOWED_CHAT_ID:
+        return
+
+    msg = event.message
+    if not msg or not msg.file:
+        return
+
+    text = event.raw_text or ""
+    imdb_match = IMDB_RE.search(text)
+    if not imdb_match:
+        return
+
+    payload = {
+        "imdb_id": imdb_match.group(1).lower(),
+        "telegram_chat_id": event.chat_id,
+        "telegram_message_id": msg.id,
+    }
+
+    ep_match = EPISODE_RE.search(text)
+    if ep_match:
+        payload["season"] = int(ep_match.group(1))
+        payload["episode"] = int(ep_match.group(2))
+
+    tier_match = TIER_RE.search(text)
+    if tier_match:
+        payload["tier"] = tier_match.group(1).lower()
+
+    status_code, result = await asyncio.to_thread(_post_ingest_sync, payload)
+    print(f"[INGEST] msg={msg.id} imdb={payload['imdb_id']} -> HTTP {status_code}: {result}")
+
+    try:
+        if result.get("ok"):
+            await event.reply(f"✅ Publicado en U-Box: {result.get('title')}")
+        else:
+            await event.reply(f"❌ Error en U-Box ({status_code}): {result.get('error', 'Error desconocido')}")
+    except Exception:
+        pass
 
 
 @asynccontextmanager
