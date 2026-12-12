@@ -37,9 +37,14 @@ for _tok in re.split(r"[,\n]+", _raw_extra):
 
 CHUNK_SIZE = 512 * 1024  # 512 KiB (múltiplo exacto de 4096 bytes)
 CACHE_TTL = 900  # 15 minutos
+BATCH_DEBOUNCE_SECONDS = 2.5
 
+VIDEO_EXTS = (".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v")
 IMDB_RE = re.compile(r"(tt\d{6,10})", re.IGNORECASE)
-EPISODE_RE = re.compile(r"[ST](\d{1,2})\s*E(\d{1,3})", re.IGNORECASE)
+EPISODE_RE = re.compile(
+    r"(?:[ST](\d{1,2})\s*[-_.\s]*E(\d{1,3})|(\d{1,2})x(\d{1,3})|(?:cap(?:itulo)?|ep(?:isodio)?)\s*\.?\s*(\d{1,3}))",
+    re.IGNORECASE,
+)
 TIER_RE = re.compile(r"\b(free|medium|premium)\b", re.IGNORECASE)
 
 client = TelegramClient(MemorySession(), API_ID, API_HASH)
@@ -51,12 +56,15 @@ for _tok in EXTRA_BOT_TOKENS:
     stream_pool.append((TelegramClient(MemorySession(), API_ID, API_HASH), _tok))
 
 _pool_index = 0
-# Caché por (bot_idx, chat_id, message_id) porque cada bot tiene su propia referencia de archivo
 message_cache: dict[tuple[int, int, int], tuple[object, float]] = {}
 
-# Memoria temporal para flujo interactivo (por chat)
-pending_videos: dict[int, int] = {}  # chat_id -> último message_id de video sin IMDb
-pending_jobs: dict[tuple[int, int], dict] = {}  # (chat_id, msg_id) -> payload listo para publicar
+# Memoria temporal para flujo interactivo a prueba de tontos (por chat)
+# Cada item en pending_queue: {"msg_id": int, "name": str, "season": int|None, "episode": int|None, "warn_mkv": bool}
+pending_queue: dict[int, list[dict]] = {}
+batch_timers: dict[int, asyncio.Task] = {}
+chat_modes: dict[int, str] = {}  # chat_id -> "series_batch" | "movie_one_by_one"
+pending_jobs: dict[tuple[int, int], dict] = {}  # (chat_id, msg_id) -> payload unitario
+pending_series_batches: dict[int, dict] = {}  # chat_id -> {"imdb_id": str, "items": list[dict]}
 
 
 def _next_stream_client() -> tuple[int, TelegramClient]:
@@ -75,6 +83,51 @@ def _is_allowed_chat(chat_id: int) -> bool:
     if not ALLOWED_CHAT_ID:
         return True
     return str(chat_id) == ALLOWED_CHAT_ID
+
+
+def _is_video_message(msg) -> bool:
+    if not msg or not msg.file:
+        return False
+    if getattr(msg, "video", None):
+        return True
+    mime = (msg.file.mime_type or "").lower()
+    if mime.startswith("video/"):
+        return True
+    name = (msg.file.name or "").lower()
+    return name.endswith(VIDEO_EXTS)
+
+
+def _extract_episode(text: str) -> tuple[int | None, int | None]:
+    m = EPISODE_RE.search(text or "")
+    if not m:
+        return None, None
+    if m.group(1) and m.group(2):
+        return int(m.group(1)), int(m.group(2))
+    if m.group(3) and m.group(4):
+        return int(m.group(3)), int(m.group(4))
+    if m.group(5):
+        return 1, int(m.group(5))
+    return None, None
+
+
+def _extract_metadata(text: str, filename: str = "") -> dict | None:
+    imdb_match = IMDB_RE.search(text or "")
+    if not imdb_match:
+        return None
+
+    data = {"imdb_id": imdb_match.group(1).lower()}
+    season, episode = _extract_episode(text)
+    if season is None and filename:
+        season, episode = _extract_episode(filename)
+    if season is not None and episode is not None:
+        data["season"] = season
+        data["episode"] = episode
+
+    tier_match = TIER_RE.search(text or "")
+    if tier_match:
+        data["tier"] = tier_match.group(1).lower()
+
+    return data
 
 
 def _post_ingest_sync(payload: dict) -> tuple[int, dict]:
@@ -101,24 +154,6 @@ def _post_ingest_sync(payload: dict) -> tuple[int, dict]:
         return exc.code, body
     except Exception as exc:
         return 500, {"ok": False, "error": str(exc)}
-
-
-def _extract_metadata(text: str) -> dict | None:
-    imdb_match = IMDB_RE.search(text or "")
-    if not imdb_match:
-        return None
-
-    data = {"imdb_id": imdb_match.group(1).lower()}
-    ep_match = EPISODE_RE.search(text or "")
-    if ep_match:
-        data["season"] = int(ep_match.group(1))
-        data["episode"] = int(ep_match.group(2))
-
-    tier_match = TIER_RE.search(text or "")
-    if tier_match:
-        data["tier"] = tier_match.group(1).lower()
-
-    return data
 
 
 async def _resolve_chat_for(tg_client: TelegramClient, chat_id: int):
@@ -168,7 +203,6 @@ async def _send_to_backup(source_chat_id: int, source_msg_id: int, result: dict,
             lines.append(f"\n📝 {synopsis}")
         caption = "\n".join(lines)
 
-        # 1. Publicar ficha con póster (o texto si no hay póster)
         if poster_url.startswith("http"):
             try:
                 await tg_client.send_file(backup_entity, poster_url, caption=caption)
@@ -177,7 +211,6 @@ async def _send_to_backup(source_chat_id: int, source_msg_id: int, result: dict,
         else:
             await tg_client.send_message(backup_entity, caption)
 
-        # 2. Copiar el video limpio debajo de la ficha
         video_caption = f"▶️ **{title}** | `{imdb_id}`"
         await tg_client.send_file(backup_entity, src_msg.media, caption=video_caption)
         print(f"[BACKUP OK] {title} copiado a {BACKUP_CHAT_ID}", flush=True)
@@ -187,9 +220,9 @@ async def _send_to_backup(source_chat_id: int, source_msg_id: int, result: dict,
         return False, str(exc)
 
 
-async def _publish_payload(chat_id: int, msg_id: int, meta: dict, tier: str) -> str:
+async def _publish_payload(chat_id: int, msg_id: int, meta: dict, tier: str) -> tuple[bool, str]:
     if not UBOX_API_URL:
-        return "❌ Falta configurar la variable `UBOX_API_URL` en Render."
+        return False, "❌ Falta configurar la variable `UBOX_API_URL` en Render."
 
     payload = {
         "imdb_id": meta["imdb_id"],
@@ -205,33 +238,97 @@ async def _publish_payload(chat_id: int, msg_id: int, meta: dict, tier: str) -> 
     print(f"[INGEST] msg={msg_id} imdb={payload['imdb_id']} tier={tier} -> HTTP {status_code}: {result}", flush=True)
 
     if not result.get("ok"):
-        return f"❌ **Error en U-Box ({status_code})**\n{result.get('error', 'Error desconocido')}"
+        return False, f"❌ **Error en U-Box ({status_code})**\n{result.get('error', 'Error desconocido')}"
 
+    state_label = "🆕 Nuevo en catálogo" if result.get("created") else "🔄 Actualizado (ya existía en U-Box)"
     backup_line = ""
     if BACKUP_CHAT_ID:
         ok_bk, bk_msg = await _send_to_backup(chat_id, msg_id, result, tier)
         backup_line = f"\n💾 Respaldo: {'✅ OK' if ok_bk else f'⚠️ {bk_msg}'}"
 
-    return (
-        f"✅ **Publicado en U-Box**\n"
+    return True, (
+        f"✅ **Publicado en U-Box** ({state_label})\n"
         f"🎬 {result.get('title')}\n"
-        f"🏷️ Plan: `{tier}`\n"
-        f"🆔 Msg ID: `{msg_id}`"
+        f"🏷️ Plan: `{tier}` | 🆔 Msg ID: `{msg_id}`"
         f"{backup_line}"
     )
 
 
-def _tier_buttons(msg_id: int):
+def _tier_buttons(prefix: str, target_id: int):
     return [
         [
-            Button.inline("🆓 Unefista (Free)", data=f"pub:{msg_id}:free".encode()),
-            Button.inline("🎬 Cinéfilo (Medium)", data=f"pub:{msg_id}:medium".encode()),
+            Button.inline("🆓 Unefista (Free)", data=f"{prefix}:{target_id}:free".encode()),
+            Button.inline("🎬 Cinéfilo (Medium)", data=f"{prefix}:{target_id}:medium".encode()),
         ],
         [
-            Button.inline("👑 Zerpanito (Premium)", data=f"pub:{msg_id}:premium".encode()),
-            Button.inline("❌ Cancelar", data=f"cancel:{msg_id}".encode()),
+            Button.inline("👑 Zerpanito (Premium)", data=f"{prefix}:{target_id}:premium".encode()),
+            Button.inline("❌ Cancelar", data=f"cancel:{prefix}:{target_id}".encode()),
         ],
     ]
+
+
+def _batch_mode_buttons():
+    return [
+        [Button.inline("📺 Es una Serie (Mismo IMDb)", data=b"mode:series")],
+        [Button.inline("🎬 Son Películas distintas (1 por 1)", data=b"mode:movies")],
+        [Button.inline("🗑️ Limpiar cola", data=b"mode:clear")],
+    ]
+
+
+async def _announce_queue(chat_id: int):
+    await asyncio.sleep(BATCH_DEBOUNCE_SECONDS)
+    batch_timers.pop(chat_id, None)
+    queue = pending_queue.get(chat_id, [])
+    if not queue:
+        return
+
+    entity = await _resolve_chat_for(client, chat_id)
+
+    if len(queue) == 1:
+        item = queue[0]
+        warn = "\n⚠️ *Aviso:* Archivo MKV/AVI (algunos navegadores o Chromecast pueden no reproducir el audio)." if item["warn_mkv"] else ""
+        ep_hint = f"\n🔎 Detectado en nombre: `T{item['season']}E{item['episode']}`" if item["season"] else ""
+        await client.send_message(
+            entity,
+            f"🎬 **Video detectado:** `{item['name']}` (ID `{item['msg_id']}`){ep_hint}{warn}\n\n"
+            "Envía ahora el **enlace o código de IMDb** (ej. `tt21357150` o `tt0903747 S01E01`).\n"
+            "*(Si vas a subir más videos de una serie, síguelos enviando ahora)*",
+        )
+        return
+
+    # Varios videos en cola -> menú inteligente
+    preview_lines = []
+    for i, item in enumerate(queue[:8], start=1):
+        ep_tag = f" `[T{item['season']}E{item['episode']}]`" if item["season"] else ""
+        mkv_tag = " ⚠️MKV" if item["warn_mkv"] else ""
+        preview_lines.append(f"{i}. `{item['name'][:38]}`{ep_tag}{mkv_tag}")
+    if len(queue) > 8:
+        preview_lines.append(f"... y {len(queue) - 8} videos más.")
+
+    await client.send_message(
+        entity,
+        f"📦 **Recibí {len(queue)} videos seguidos:**\n"
+        + "\n".join(preview_lines)
+        + "\n\n**¿Qué acabas de subir?** Elige una opción:",
+        buttons=_batch_mode_buttons(),
+    )
+
+
+async def _prompt_next_movie_in_queue(chat_id: int):
+    queue = pending_queue.get(chat_id, [])
+    entity = await _resolve_chat_for(client, chat_id)
+    if not queue:
+        chat_modes.pop(chat_id, None)
+        await client.send_message(entity, "🎉 **¡Cola terminada!** Todos los videos fueron procesados.")
+        return
+
+    nxt = queue[0]
+    await client.send_message(
+        entity,
+        f"🎬 **Siguiente película en cola ({len(queue)} restantes):**\n"
+        f"• Archivo: `{nxt['name']}` (ID `{nxt['msg_id']}`)\n\n"
+        "Envía su **enlace o código de IMDb** (o escribe `/limpiar` para cancelar el resto).",
+    )
 
 
 @client.on(events.NewMessage(pattern=r"^/help(@\w+)?$"))
@@ -239,18 +336,18 @@ async def _cmd_help(event):
     if not _is_allowed_chat(event.chat_id):
         return
     help_text = (
-        "🎬 **U-Box Streamer — Ayuda**\n\n"
-        "**1. Subir todo junto:**\n"
-        "Envía el video con el enlace o código IMDb en el texto.\n"
-        "• Película: `https://www.imdb.com/title/tt21357150/`\n"
-        "• Episodio: `tt0903747 S01E01`\n"
-        "• Publicación directa sin botones: `tt21357150 free` (o `medium` / `premium`)\n\n"
-        "**2. Subir por separado:**\n"
-        "Primero envía el video solo. Luego envía el enlace de IMDb en el siguiente mensaje "
-        "(o responde a cualquier video anterior con el enlace de IMDb).\n\n"
+        "🎬 **U-Box Streamer — Guía rápida**\n\n"
+        "**1. Una película o episodio:**\n"
+        "Sube el video con el enlace IMDb en el texto, o sube el video solo y luego envía el IMDb.\n"
+        "• Película: `tt21357150` (o `tt21357150 free` para publicar directo)\n"
+        "• Episodio: `tt0903747 S01E01`\n\n"
+        "**2. Varios videos a la vez (Serie o varias Películas):**\n"
+        "Reenvía todos los videos seguidos. El bot los agrupa en 2 segundos y te pregunta con botones "
+        "si son una **Serie** (un solo IMDb para todos) o **Películas distintas** (guiado 1 por 1).\n\n"
         "**Comandos:**\n"
-        "• `/help` — Muestra esta guía\n"
-        "• `/status` — Verifica la conexión con U-Box, respaldo y pool de bots"
+        "• `/cola` — Ver videos en espera\n"
+        "• `/limpiar` — Vaciar la cola y cancelar pendientes\n"
+        "• `/status` — Ver estado de U-Box, respaldo y pool de bots"
     )
     await event.reply(help_text)
 
@@ -261,17 +358,45 @@ async def _cmd_status(event):
         return
     active_workers = sum(1 for c, _ in stream_pool if c.is_connected())
     bk_bot_status = "✅ Bot independiente activo" if (backup_client and backup_client.is_connected()) else "Mismo bot principal"
+    q_len = len(pending_queue.get(event.chat_id, []))
     status_text = (
         "📡 **Estado de U-Box Bridge**\n"
         f"• Chat ID actual: `{event.chat_id}`\n"
-        f"• ALLOWED_CHAT_ID: `{ALLOWED_CHAT_ID or 'No restringido'}`\n"
         f"• UBOX_API_URL: `{UBOX_API_URL or '❌ NO CONFIGURADA'}`\n"
         f"• BACKUP_CHAT_ID: `{BACKUP_CHAT_ID or 'No configurado'}`\n"
         f"• Bot de respaldo: {bk_bot_status}\n"
         f"• Pool de streaming: `{active_workers}/{len(stream_pool)}` bots activos\n"
-        f"• Video en espera: `{pending_videos.get(event.chat_id, 'Ninguno')}`"
+        f"• Videos en cola: `{q_len}` (Modo: `{chat_modes.get(event.chat_id, 'normal')}`)"
     )
     await event.reply(status_text)
+
+
+@client.on(events.NewMessage(pattern=r"^/cola(@\w+)?$"))
+async def _cmd_queue(event):
+    if not _is_allowed_chat(event.chat_id):
+        return
+    queue = pending_queue.get(event.chat_id, [])
+    if not queue:
+        await event.reply("📭 La cola está vacía. No hay videos pendientes.")
+        return
+    lines = [f"{i}. `{it['name']}` (ID `{it['msg_id']}`)" for i, it in enumerate(queue, start=1)]
+    await event.reply(
+        f"📦 **Videos en cola ({len(queue)}):**\n" + "\n".join(lines[:15]),
+        buttons=_batch_mode_buttons() if len(queue) > 1 else None,
+    )
+
+
+@client.on(events.NewMessage(pattern=r"^/limpiar(@\w+)?$"))
+async def _cmd_clear(event):
+    if not _is_allowed_chat(event.chat_id):
+        return
+    pending_queue.pop(event.chat_id, None)
+    chat_modes.pop(event.chat_id, None)
+    pending_series_batches.pop(event.chat_id, None)
+    task = batch_timers.pop(event.chat_id, None)
+    if task:
+        task.cancel()
+    await event.reply("🧹 Cola limpiada y modos reiniciados.")
 
 
 @client.on(events.NewMessage)
@@ -280,84 +405,192 @@ async def _handle_channel_updates(event):
     msg = event.message
     text = (event.raw_text or "").strip()
 
-    if text.startswith("/help") or text.startswith("/status"):
+    if text.startswith(("/help", "/status", "/cola", "/limpiar")):
         return
-
-    print(
-        f"[TG] chat_id={event.chat_id} msg_id={getattr(msg, 'id', None)} "
-        f"has_file={bool(msg and msg.file)} text={text[:60]!r}",
-        flush=True,
-    )
 
     if not _is_allowed_chat(event.chat_id):
-        print(f"[INGEST SKIP] chat_id {event.chat_id} != ALLOWED_CHAT_ID ({ALLOWED_CHAT_ID})", flush=True)
         return
 
-    meta = _extract_metadata(text)
-
-    # Caso 1: Llega un video
+    # Caso 1: Llega un archivo -> ignorar si NO es video (fotos, stickers, PDFs, etc.)
     if msg and msg.file:
-        if not meta:
-            pending_videos[event.chat_id] = msg.id
+        if not _is_video_message(msg):
+            return
+
+        filename = msg.file.name or f"video_{msg.id}.mp4"
+        warn_mkv = filename.lower().endswith((".mkv", ".avi"))
+        meta = _extract_metadata(text, filename)
+
+        # Si el video ya trae IMDb en el texto, se procesa directo sin entrar a la cola
+        if meta:
+            if "tier" in meta:
+                _, res_text = await _publish_payload(event.chat_id, msg.id, meta, meta["tier"])
+                await event.reply(res_text)
+                return
+
+            pending_jobs[(event.chat_id, msg.id)] = meta
+            ep_info = f" (T{meta['season']}E{meta['episode']})" if "season" in meta else ""
+            warn_line = "\n⚠️ *Aviso:* Formato MKV/AVI." if warn_mkv else ""
             await event.reply(
-                f"🎬 Video detectado (ID `{msg.id}`).\n"
-                "Envía ahora el **enlace o código de IMDb** (ej. `tt21357150` o `tt0903747 S01E01`) "
-                "para vincularlo y elegir el plan."
+                f"🎬 **Listo para publicar**\n"
+                f"• IMDb: `{meta['imdb_id']}`{ep_info}\n"
+                f"• Video: `{filename}` (ID `{msg.id}`){warn_line}\n\n"
+                "Elige el plan para publicarlo en U-Box:",
+                buttons=_tier_buttons("pub", msg.id),
             )
             return
 
-        # Video + IMDb juntos
-        if "tier" in meta:
-            res_text = await _publish_payload(event.chat_id, msg.id, meta, meta["tier"])
-            await event.reply(res_text)
+        # Video sin IMDb -> entra a la cola con debounce de 2.5s
+        season, episode = _extract_episode(text)
+        if season is None:
+            season, episode = _extract_episode(filename)
+
+        queue = pending_queue.setdefault(event.chat_id, [])
+        if not any(it["msg_id"] == msg.id for it in queue):
+            queue.append({
+                "msg_id": msg.id,
+                "name": filename,
+                "season": season,
+                "episode": episode,
+                "warn_mkv": warn_mkv,
+            })
+
+        old_task = batch_timers.get(event.chat_id)
+        if old_task and not old_task.done():
+            old_task.cancel()
+        batch_timers[event.chat_id] = asyncio.create_task(_announce_queue(event.chat_id))
+        return
+
+    # Caso 2: Llega texto con enlace/código IMDb
+    meta = _extract_metadata(text)
+    if not meta:
+        return
+
+    # 2A: Si está en modo "Serie en lote"
+    if chat_modes.get(event.chat_id) == "series_batch" and not event.is_reply:
+        queue = pending_queue.get(event.chat_id, [])
+        if not queue:
+            chat_modes.pop(event.chat_id, None)
+            await event.reply("⚠️ No hay videos en la cola para esta serie.")
             return
 
-        pending_jobs[(event.chat_id, msg.id)] = meta
-        ep_info = f" (T{meta['season']}E{meta['episode']})" if "season" in meta else ""
+        start_season = meta.get("season") or 1
+        start_ep = meta.get("episode") or 1
+        assigned = []
+        next_ep = start_ep
+
+        for item in queue:
+            s = item["season"] if item["season"] is not None else start_season
+            e = item["episode"] if item["episode"] is not None else next_ep
+            if item["episode"] is None:
+                next_ep += 1
+            else:
+                next_ep = e + 1
+            assigned.append({
+                "msg_id": item["msg_id"],
+                "name": item["name"],
+                "season": s,
+                "episode": e,
+            })
+
+        pending_series_batches[event.chat_id] = {
+            "imdb_id": meta["imdb_id"],
+            "items": assigned,
+        }
+
+        if "tier" in meta:
+            await _execute_series_batch(event, event.chat_id, meta["tier"])
+            return
+
+        preview = "\n".join(
+            f"• `T{it['season']:02d}E{it['episode']:02d}` ← `{it['name'][:34]}`"
+            for it in assigned[:10]
+        )
+        if len(assigned) > 10:
+            preview += f"\n... y {len(assigned) - 10} episodios más."
+
         await event.reply(
-            f"🎬 **Listo para publicar**\n"
-            f"• IMDb: `{meta['imdb_id']}`{ep_info}\n"
-            f"• Video ID: `{msg.id}`\n\n"
-            "Elige el plan para publicarlo en U-Box:",
-            buttons=_tier_buttons(msg.id),
+            f"📺 **Lote de Serie listo ({len(assigned)} episodios)**\n"
+            f"• IMDb: `{meta['imdb_id']}`\n\n"
+            f"{preview}\n\n"
+            "Elige el plan para publicar todos en U-Box:",
+            buttons=_tier_buttons("batch", event.chat_id),
         )
         return
 
-    # Caso 2: Llega solo texto con enlace/código IMDb (por separado)
-    if meta:
-        target_msg_id = None
+    # 2B: Publicación unitaria (respuesta directa a un video o el primero de la cola)
+    target_item = None
+    if event.is_reply:
+        replied = await event.get_reply_message()
+        if _is_video_message(replied):
+            fname = replied.file.name or f"video_{replied.id}.mp4"
+            s, e = _extract_episode(fname)
+            target_item = {"msg_id": replied.id, "name": fname, "season": s, "episode": e}
 
-        # Si respondió a un mensaje anterior con video, usamos ese video
-        if event.is_reply:
-            replied = await event.get_reply_message()
-            if replied and replied.file:
-                target_msg_id = replied.id
+    if not target_item:
+        queue = pending_queue.get(event.chat_id, [])
+        if queue:
+            target_item = queue.pop(0)
 
-        # Si no es respuesta, usamos el último video subido en espera
-        if not target_msg_id:
-            target_msg_id = pending_videos.pop(event.chat_id, None)
-
-        if not target_msg_id:
-            await event.reply(
-                "⚠️ Detecté el IMDb `" + meta["imdb_id"] + "`, pero no hay ningún video en espera.\n"
-                "Sube primero el video o responde directamente al mensaje del video con el enlace de IMDb."
-            )
-            return
-
-        if "tier" in meta:
-            res_text = await _publish_payload(event.chat_id, target_msg_id, meta, meta["tier"])
-            await event.reply(res_text)
-            return
-
-        pending_jobs[(event.chat_id, target_msg_id)] = meta
-        ep_info = f" (T{meta['season']}E{meta['episode']})" if "season" in meta else ""
+    if not target_item:
         await event.reply(
-            f"🔗 **Video vinculado**\n"
-            f"• IMDb: `{meta['imdb_id']}`{ep_info}\n"
-            f"• Video ID: `{target_msg_id}`\n\n"
-            "Elige el plan para publicarlo en U-Box:",
-            buttons=_tier_buttons(target_msg_id),
+            f"⚠️ Detecté el IMDb `{meta['imdb_id']}`, pero no hay ningún video en espera.\n"
+            "Sube primero el video o responde directamente al video con el enlace de IMDb."
         )
+        return
+
+    # Si no puso SxxExx en el texto, aprovechamos el del nombre del archivo si existe
+    if "season" not in meta and target_item.get("season"):
+        meta["season"] = target_item["season"]
+        meta["episode"] = target_item["episode"]
+
+    if "tier" in meta:
+        _, res_text = await _publish_payload(event.chat_id, target_item["msg_id"], meta, meta["tier"])
+        await event.reply(res_text)
+        if chat_modes.get(event.chat_id) == "movie_one_by_one":
+            await _prompt_next_movie_in_queue(event.chat_id)
+        return
+
+    pending_jobs[(event.chat_id, target_item["msg_id"])] = meta
+    ep_info = f" (T{meta['season']}E{meta['episode']})" if "season" in meta else ""
+    await event.reply(
+        f"🔗 **Video vinculado**\n"
+        f"• IMDb: `{meta['imdb_id']}`{ep_info}\n"
+        f"• Archivo: `{target_item['name']}` (ID `{target_item['msg_id']}`)\n\n"
+        "Elige el plan para publicarlo en U-Box:",
+        buttons=_tier_buttons("pub", target_item["msg_id"]),
+    )
+
+
+async def _execute_series_batch(event, chat_id: int, tier: str):
+    batch = pending_series_batches.pop(chat_id, None)
+    if not batch:
+        return
+    pending_queue.pop(chat_id, None)
+    chat_modes.pop(chat_id, None)
+
+    items = batch["items"]
+    imdb_id = batch["imdb_id"]
+    status_msg = await event.reply(f"⏳ Publicando {len(items)} episodios de `{imdb_id}` en U-Box...")
+
+    ok_count = 0
+    errors = []
+    for it in items:
+        meta = {"imdb_id": imdb_id, "season": it["season"], "episode": it["episode"]}
+        ok, msg_txt = await _publish_payload(chat_id, it["msg_id"], meta, tier)
+        if ok:
+            ok_count += 1
+        else:
+            errors.append(f"T{it['season']}E{it['episode']}: {msg_txt}")
+        await asyncio.sleep(0.5)
+
+    summary = (
+        f"✅ **Lote de serie finalizado**\n"
+        f"• IMDb: `{imdb_id}` | Plan: `{tier}`\n"
+        f"• Publicados: **{ok_count}/{len(items)}**"
+    )
+    if errors:
+        summary += "\n\n⚠️ **Errores:**\n" + "\n".join(errors[:5])
+    await status_msg.edit(summary)
 
 
 @client.on(events.CallbackQuery)
@@ -370,13 +603,58 @@ async def _handle_callbacks(event):
     parts = data.split(":")
     action = parts[0]
 
-    if action == "cancel" and len(parts) == 2:
-        msg_id = int(parts[1])
-        pending_jobs.pop((event.chat_id, msg_id), None)
+    # Selección de modo para cola múltiple
+    if action == "mode" and len(parts) == 2:
+        mode = parts[1]
+        if mode == "clear":
+            pending_queue.pop(event.chat_id, None)
+            chat_modes.pop(event.chat_id, None)
+            pending_series_batches.pop(event.chat_id, None)
+            await event.edit("🗑️ Cola limpiada.")
+            await event.answer("Cola vacía")
+            return
+
+        if mode == "series":
+            chat_modes[event.chat_id] = "series_batch"
+            await event.edit(
+                "📺 **Modo Serie activado.**\n\n"
+                "Envía el **enlace o código IMDb de la serie**.\n"
+                "• Si tus archivos ya tienen `S01E01` en el nombre, solo envía el IMDb (ej. `tt0903747`).\n"
+                "• Si NO tienen número, indica desde cuál empezar (ej. `tt0903747 S01E01`) y el bot los numera en orden."
+            )
+            await event.answer("Modo Serie")
+            return
+
+        if mode == "movies":
+            chat_modes[event.chat_id] = "movie_one_by_one"
+            await event.edit("🎬 **Modo Películas distintas activado (1 por 1).**")
+            await event.answer("Modo Películas")
+            await _prompt_next_movie_in_queue(event.chat_id)
+            return
+
+    # Cancelar publicación unitaria o lote
+    if action == "cancel" and len(parts) == 3:
+        prefix, target_id = parts[1], int(parts[2])
+        if prefix == "pub":
+            pending_jobs.pop((event.chat_id, target_id), None)
+        elif prefix == "batch":
+            pending_series_batches.pop(event.chat_id, None)
         await event.edit("❌ Publicación cancelada.")
         await event.answer("Cancelado")
         return
 
+    # Publicar lote de serie
+    if action == "batch" and len(parts) == 3:
+        tier = parts[2]
+        if event.chat_id not in pending_series_batches:
+            await event.answer("Este lote ya expiró o fue procesado.", alert=True)
+            return
+        await event.answer("Publicando lote...")
+        await event.edit("⏳ Procesando lote de episodios...")
+        await _execute_series_batch(event, event.chat_id, tier)
+        return
+
+    # Publicar video individual
     if action == "pub" and len(parts) == 3:
         msg_id = int(parts[1])
         tier = parts[2]
@@ -387,8 +665,11 @@ async def _handle_callbacks(event):
 
         await event.answer("Publicando en U-Box...")
         await event.edit(f"⏳ Importando `{meta['imdb_id']}` desde TMDB y respaldando...")
-        res_text = await _publish_payload(event.chat_id, msg_id, meta, tier)
+        _, res_text = await _publish_payload(event.chat_id, msg_id, meta, tier)
         await event.edit(res_text)
+
+        if chat_modes.get(event.chat_id) == "movie_one_by_one":
+            await _prompt_next_movie_in_queue(event.chat_id)
 
 
 @asynccontextmanager
