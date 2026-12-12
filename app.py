@@ -12,6 +12,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response, StreamingResponse
 from telethon import Button, TelegramClient, events, utils
+from telethon.errors import FloodWaitError
 from telethon.sessions import MemorySession
 from telethon.tl.functions.channels import GetChannelsRequest
 from telethon.tl.types import InputChannel
@@ -42,7 +43,7 @@ BATCH_DEBOUNCE_SECONDS = 2.5
 VIDEO_EXTS = (".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v")
 IMDB_RE = re.compile(r"(tt\d{6,10})", re.IGNORECASE)
 EPISODE_RE = re.compile(
-    r"(?:[ST](\d{1,2})\s*[-_.\s]*E(\d{1,3})|(\d{1,2})x(\d{1,3})|(?:cap(?:itulo)?|ep(?:isodio)?)\s*\.?\s*(\d{1,3}))",
+    r"(?:[ST](\d{1,2})\s*[-_.\s]*E(\d{1,3})|(\d{1,2})x(\d{1,3})|(?:cap(?:itulo|ítulo)?|ep(?:isodio)?)\s*\.?\s*(\d{1,3}))",
     re.IGNORECASE,
 )
 TIER_RE = re.compile(r"\b(free|medium|premium)\b", re.IGNORECASE)
@@ -59,12 +60,12 @@ _pool_index = 0
 message_cache: dict[tuple[int, int, int], tuple[object, float]] = {}
 
 # Memoria temporal para flujo interactivo a prueba de tontos (por chat)
-# Cada item en pending_queue: {"msg_id": int, "name": str, "season": int|None, "episode": int|None, "warn_mkv": bool}
 pending_queue: dict[int, list[dict]] = {}
 batch_timers: dict[int, asyncio.Task] = {}
 chat_modes: dict[int, str] = {}  # chat_id -> "series_batch" | "movie_one_by_one"
 pending_jobs: dict[tuple[int, int], dict] = {}  # (chat_id, msg_id) -> payload unitario
 pending_series_batches: dict[int, dict] = {}  # chat_id -> {"imdb_id": str, "items": list[dict]}
+backed_up_season_posters: set[tuple[str, int]] = set()  # (imdb_id, season) ya con póster enviado
 
 
 def _next_stream_client() -> tuple[int, TelegramClient]:
@@ -173,7 +174,26 @@ async def _resolve_chat_for(tg_client: TelegramClient, chat_id: int):
         )
 
 
-async def _send_to_backup(source_chat_id: int, source_msg_id: int, result: dict, tier: str) -> tuple[bool, str]:
+async def _safe_tg_call(coro_factory, retries: int = 2):
+    for attempt in range(retries + 1):
+        try:
+            return await coro_factory()
+        except FloodWaitError as fw:
+            if attempt >= retries:
+                raise
+            wait_s = min(fw.seconds + 1, 60)
+            print(f"[FLOODWAIT] Esperando {wait_s}s...", flush=True)
+            await asyncio.sleep(wait_s)
+
+
+async def _send_to_backup(
+    source_chat_id: int,
+    source_msg_id: int,
+    result: dict,
+    tier: str,
+    season: int | None = None,
+    episode: int | None = None,
+) -> tuple[bool, str]:
     if not BACKUP_CHAT_ID:
         return False, "No configurado"
 
@@ -181,7 +201,7 @@ async def _send_to_backup(source_chat_id: int, source_msg_id: int, result: dict,
     try:
         backup_entity = await _resolve_chat_for(tg_client, int(BACKUP_CHAT_ID))
         source_entity = await _resolve_chat_for(tg_client, source_chat_id)
-        src_msg = await tg_client.get_messages(source_entity, ids=source_msg_id)
+        src_msg = await _safe_tg_call(lambda: tg_client.get_messages(source_entity, ids=source_msg_id))
         if not src_msg or not src_msg.media:
             return False, "No se pudo leer el video origen desde el bot de respaldo"
 
@@ -191,29 +211,40 @@ async def _send_to_backup(source_chat_id: int, source_msg_id: int, result: dict,
         synopsis = (result.get("synopsis") or "").strip()
         if len(synopsis) > 650:
             synopsis = synopsis[:647] + "..."
-        imdb_id = result.get("imdb_id", "")
+        imdb_id = (result.get("imdb_id") or "").lower()
         poster_url = (result.get("poster_url") or "").strip()
 
-        header = f"🎬 **{title}**" + (f" ({year})" if year else "")
-        lines = [header]
-        if genres:
-            lines.append(f"🎭 **Géneros:** {genres}")
-        lines.append(f"🏷️ **Plan:** `{tier}` | 🆔 `{imdb_id}`")
-        if synopsis:
-            lines.append(f"\n📝 {synopsis}")
-        caption = "\n".join(lines)
+        # Películas: siempre póster. Series: 1 solo póster por temporada.
+        season_key = (imdb_id, season) if (imdb_id and season is not None) else None
+        should_send_poster = (season_key is None) or (season_key not in backed_up_season_posters)
 
-        if poster_url.startswith("http"):
-            try:
-                await tg_client.send_file(backup_entity, poster_url, caption=caption)
-            except Exception:
-                await tg_client.send_message(backup_entity, caption)
-        else:
-            await tg_client.send_message(backup_entity, caption)
+        if should_send_poster:
+            header = f"🎬 **{title}**" + (f" ({year})" if year else "")
+            lines = [header]
+            if season is not None:
+                lines.append(f"📺 **Temporada {season}**")
+            if genres:
+                lines.append(f"🎭 **Géneros:** {genres}")
+            lines.append(f"🏷️ **Plan:** `{tier}` | 🆔 `{imdb_id}`")
+            if synopsis:
+                lines.append(f"\n📝 {synopsis}")
+            caption = "\n".join(lines)
 
-        video_caption = f"▶️ **{title}** | `{imdb_id}`"
-        await tg_client.send_file(backup_entity, src_msg.media, caption=video_caption)
-        print(f"[BACKUP OK] {title} copiado a {BACKUP_CHAT_ID}", flush=True)
+            if poster_url.startswith("http"):
+                try:
+                    await _safe_tg_call(lambda: tg_client.send_file(backup_entity, poster_url, caption=caption))
+                except Exception:
+                    await _safe_tg_call(lambda: tg_client.send_message(backup_entity, caption))
+            else:
+                await _safe_tg_call(lambda: tg_client.send_message(backup_entity, caption))
+
+            if season_key is not None:
+                backed_up_season_posters.add(season_key)
+
+        ep_part = f" — `T{season:02d}E{episode:02d}`" if (season is not None and episode is not None) else ""
+        video_caption = f"▶️ **{title}**{ep_part} | `{imdb_id}`"
+        await _safe_tg_call(lambda: tg_client.send_file(backup_entity, src_msg.media, caption=video_caption))
+        print(f"[BACKUP OK] {title}{ep_part} copiado a {BACKUP_CHAT_ID}", flush=True)
         return True, "Respaldado en canal secundario"
     except Exception as exc:
         print(f"[BACKUP ERROR] {exc}", flush=True)
@@ -243,7 +274,14 @@ async def _publish_payload(chat_id: int, msg_id: int, meta: dict, tier: str) -> 
     state_label = "🆕 Nuevo en catálogo" if result.get("created") else "🔄 Actualizado (ya existía en U-Box)"
     backup_line = ""
     if BACKUP_CHAT_ID:
-        ok_bk, bk_msg = await _send_to_backup(chat_id, msg_id, result, tier)
+        ok_bk, bk_msg = await _send_to_backup(
+            chat_id,
+            msg_id,
+            result,
+            tier,
+            season=meta.get("season"),
+            episode=meta.get("episode"),
+        )
         backup_line = f"\n💾 Respaldo: {'✅ OK' if ok_bk else f'⚠️ {bk_msg}'}"
 
     return True, (
@@ -296,7 +334,6 @@ async def _announce_queue(chat_id: int):
         )
         return
 
-    # Varios videos en cola -> menú inteligente
     preview_lines = []
     for i, item in enumerate(queue[:8], start=1):
         ep_tag = f" `[T{item['season']}E{item['episode']}]`" if item["season"] else ""
@@ -333,7 +370,7 @@ async def _prompt_next_movie_in_queue(chat_id: int):
 
 @client.on(events.NewMessage(pattern=r"^/help(@\w+)?$"))
 async def _cmd_help(event):
-    if not _is_allowed_chat(event.chat_id):
+    if event.out or not _is_allowed_chat(event.chat_id):
         return
     help_text = (
         "🎬 **U-Box Streamer — Guía rápida**\n\n"
@@ -343,18 +380,26 @@ async def _cmd_help(event):
         "• Episodio: `tt0903747 S01E01`\n\n"
         "**2. Varios videos a la vez (Serie o varias Películas):**\n"
         "Reenvía todos los videos seguidos. El bot los agrupa en 2 segundos y te pregunta con botones "
-        "si son una **Serie** (un solo IMDb para todos) o **Películas distintas** (guiado 1 por 1).\n\n"
+        "si son una **Serie** (1 solo póster por temporada en respaldo) o **Películas distintas** (1 por 1).\n\n"
         "**Comandos:**\n"
         "• `/cola` — Ver videos en espera\n"
         "• `/limpiar` — Vaciar la cola y cancelar pendientes\n"
+        "• `/id` — Ver el ID de este chat\n"
         "• `/status` — Ver estado de U-Box, respaldo y pool de bots"
     )
     await event.reply(help_text)
 
 
+@client.on(events.NewMessage(pattern=r"^/id(@\w+)?$"))
+async def _cmd_id(event):
+    if event.out:
+        return
+    await event.reply(f"🆔 **ID de este chat:** `{event.chat_id}`")
+
+
 @client.on(events.NewMessage(pattern=r"^/status(@\w+)?$"))
 async def _cmd_status(event):
-    if not _is_allowed_chat(event.chat_id):
+    if event.out or not _is_allowed_chat(event.chat_id):
         return
     active_workers = sum(1 for c, _ in stream_pool if c.is_connected())
     bk_bot_status = "✅ Bot independiente activo" if (backup_client and backup_client.is_connected()) else "Mismo bot principal"
@@ -373,7 +418,7 @@ async def _cmd_status(event):
 
 @client.on(events.NewMessage(pattern=r"^/cola(@\w+)?$"))
 async def _cmd_queue(event):
-    if not _is_allowed_chat(event.chat_id):
+    if event.out or not _is_allowed_chat(event.chat_id):
         return
     queue = pending_queue.get(event.chat_id, [])
     if not queue:
@@ -388,7 +433,7 @@ async def _cmd_queue(event):
 
 @client.on(events.NewMessage(pattern=r"^/limpiar(@\w+)?$"))
 async def _cmd_clear(event):
-    if not _is_allowed_chat(event.chat_id):
+    if event.out or not _is_allowed_chat(event.chat_id):
         return
     pending_queue.pop(event.chat_id, None)
     chat_modes.pop(event.chat_id, None)
@@ -402,16 +447,19 @@ async def _cmd_clear(event):
 @client.on(events.NewMessage)
 @client.on(events.MessageEdited)
 async def _handle_channel_updates(event):
+    if event.out:
+        return
+
     msg = event.message
     text = (event.raw_text or "").strip()
 
-    if text.startswith(("/help", "/status", "/cola", "/limpiar")):
+    if text.startswith(("/help", "/status", "/cola", "/limpiar", "/id")):
         return
 
     if not _is_allowed_chat(event.chat_id):
         return
 
-    # Caso 1: Llega un archivo -> ignorar si NO es video (fotos, stickers, PDFs, etc.)
+    # Caso 1: Llega un archivo -> ignorar si NO es video
     if msg and msg.file:
         if not _is_video_message(msg):
             return
@@ -439,7 +487,7 @@ async def _handle_channel_updates(event):
             )
             return
 
-        # Video sin IMDb -> entra a la cola con debounce de 2.5s
+        # Video sin IMDb -> entra a la cola con debounce
         season, episode = _extract_episode(text)
         if season is None:
             season, episode = _extract_episode(filename)
@@ -465,7 +513,7 @@ async def _handle_channel_updates(event):
     if not meta:
         return
 
-    # 2A: Si está en modo "Serie en lote"
+    # 2A: Modo "Serie en lote"
     if chat_modes.get(event.chat_id) == "series_batch" and not event.is_reply:
         queue = pending_queue.get(event.chat_id, [])
         if not queue:
@@ -492,6 +540,7 @@ async def _handle_channel_updates(event):
                 "episode": e,
             })
 
+        assigned.sort(key=lambda it: (it["season"], it["episode"]))
         pending_series_batches[event.chat_id] = {
             "imdb_id": meta["imdb_id"],
             "items": assigned,
@@ -538,7 +587,6 @@ async def _handle_channel_updates(event):
         )
         return
 
-    # Si no puso SxxExx en el texto, aprovechamos el del nombre del archivo si existe
     if "season" not in meta and target_item.get("season"):
         meta["season"] = target_item["season"]
         meta["episode"] = target_item["episode"]
@@ -568,25 +616,34 @@ async def _execute_series_batch(event, chat_id: int, tier: str):
     pending_queue.pop(chat_id, None)
     chat_modes.pop(chat_id, None)
 
-    items = batch["items"]
+    items = sorted(batch["items"], key=lambda it: (it["season"], it["episode"]))
     imdb_id = batch["imdb_id"]
-    status_msg = await event.reply(f"⏳ Publicando {len(items)} episodios de `{imdb_id}` en U-Box...")
+    total = len(items)
+    status_msg = await event.reply(f"⏳ Publicando **0/{total}** episodios de `{imdb_id}` en U-Box...")
 
     ok_count = 0
     errors = []
-    for it in items:
+    for idx, it in enumerate(items, start=1):
         meta = {"imdb_id": imdb_id, "season": it["season"], "episode": it["episode"]}
         ok, msg_txt = await _publish_payload(chat_id, it["msg_id"], meta, tier)
         if ok:
             ok_count += 1
         else:
-            errors.append(f"T{it['season']}E{it['episode']}: {msg_txt}")
-        await asyncio.sleep(0.5)
+            errors.append(f"T{it['season']:02d}E{it['episode']:02d}: {msg_txt}")
+
+        if idx % 3 == 0 and idx < total:
+            try:
+                await status_msg.edit(
+                    f"⏳ Publicando **{idx}/{total}** episodios de `{imdb_id}` en U-Box..."
+                )
+            except Exception:
+                pass
+        await asyncio.sleep(0.6)
 
     summary = (
         f"✅ **Lote de serie finalizado**\n"
         f"• IMDb: `{imdb_id}` | Plan: `{tier}`\n"
-        f"• Publicados: **{ok_count}/{len(items)}**"
+        f"• Publicados: **{ok_count}/{total}**"
     )
     if errors:
         summary += "\n\n⚠️ **Errores:**\n" + "\n".join(errors[:5])
@@ -641,6 +698,8 @@ async def _handle_callbacks(event):
             pending_series_batches.pop(event.chat_id, None)
         await event.edit("❌ Publicación cancelada.")
         await event.answer("Cancelado")
+        if prefix == "pub" and chat_modes.get(event.chat_id) == "movie_one_by_one":
+            await _prompt_next_movie_in_queue(event.chat_id)
         return
 
     # Publicar lote de serie
@@ -717,6 +776,12 @@ def verify_token(token: str | None, request: Request):
 async def get_cached_message(bot_idx: int, tg_client: TelegramClient, chat_id: int, message_id: int):
     key = (bot_idx, chat_id, message_id)
     now = time.monotonic()
+
+    if len(message_cache) > 500:
+        expired = [k for k, (_, ts) in message_cache.items() if (now - ts) >= CACHE_TTL]
+        for k in expired:
+            message_cache.pop(k, None)
+
     cached = message_cache.get(key)
     if cached and (now - cached[1]) < CACHE_TTL:
         return cached[0]
