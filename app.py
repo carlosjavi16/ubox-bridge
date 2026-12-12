@@ -22,6 +22,8 @@ BOT_TOKEN = os.environ["BOT_TOKEN"]
 STREAM_SECRET = os.environ["STREAM_SECRET"]
 ALLOWED_CHAT_ID = os.environ.get("ALLOWED_CHAT_ID", "").strip()
 UBOX_API_URL = os.environ.get("UBOX_API_URL", "").strip().rstrip("/")
+BACKUP_CHAT_ID = os.environ.get("BACKUP_CHAT_ID", "").strip()
+BACKUP_BOT_TOKEN = os.environ.get("BACKUP_BOT_TOKEN", "").strip()
 
 CHUNK_SIZE = 512 * 1024  # 512 KiB (múltiplo exacto de 4096 bytes)
 CACHE_TTL = 900  # 15 minutos
@@ -31,6 +33,7 @@ EPISODE_RE = re.compile(r"[ST](\d{1,2})\s*E(\d{1,3})", re.IGNORECASE)
 TIER_RE = re.compile(r"\b(free|medium|premium)\b", re.IGNORECASE)
 
 client = TelegramClient(MemorySession(), API_ID, API_HASH)
+backup_client = TelegramClient(MemorySession(), API_ID, API_HASH) if BACKUP_BOT_TOKEN else None
 message_cache: dict[tuple[int, int], tuple[object, float]] = {}
 
 # Memoria temporal para flujo interactivo (por chat)
@@ -88,6 +91,72 @@ def _extract_metadata(text: str) -> dict | None:
     return data
 
 
+async def _resolve_chat_for(tg_client: TelegramClient, chat_id: int):
+    try:
+        return await tg_client.get_input_entity(chat_id)
+    except ValueError:
+        real_id, _ = utils.resolve_id(chat_id)
+        try:
+            res = await tg_client(GetChannelsRequest([InputChannel(real_id, 0)]))
+            if res.chats:
+                return await tg_client.get_input_entity(res.chats[0])
+        except Exception:
+            pass
+        raise HTTPException(
+            status_code=404,
+            detail="Canal aún no en caché. Envía un mensaje corto en tu canal de Telegram y recarga.",
+        )
+
+
+async def _send_to_backup(source_chat_id: int, source_msg_id: int, result: dict, tier: str) -> tuple[bool, str]:
+    if not BACKUP_CHAT_ID:
+        return False, "No configurado"
+
+    tg_client = backup_client if backup_client else client
+    try:
+        backup_entity = await _resolve_chat_for(tg_client, int(BACKUP_CHAT_ID))
+        source_entity = await _resolve_chat_for(tg_client, source_chat_id)
+        src_msg = await tg_client.get_messages(source_entity, ids=source_msg_id)
+        if not src_msg or not src_msg.media:
+            return False, "No se pudo leer el video origen desde el bot de respaldo"
+
+        title = result.get("title", "Sin título")
+        year = result.get("year") or ""
+        genres = ", ".join(result.get("genres") or [])
+        synopsis = (result.get("synopsis") or "").strip()
+        if len(synopsis) > 650:
+            synopsis = synopsis[:647] + "..."
+        imdb_id = result.get("imdb_id", "")
+        poster_url = (result.get("poster_url") or "").strip()
+
+        header = f"🎬 **{title}**" + (f" ({year})" if year else "")
+        lines = [header]
+        if genres:
+            lines.append(f"🎭 **Géneros:** {genres}")
+        lines.append(f"🏷️ **Plan:** `{tier}` | 🆔 `{imdb_id}`")
+        if synopsis:
+            lines.append(f"\n📝 {synopsis}")
+        caption = "\n".join(lines)
+
+        # 1. Publicar ficha con póster (o texto si no hay póster)
+        if poster_url.startswith("http"):
+            try:
+                await tg_client.send_file(backup_entity, poster_url, caption=caption)
+            except Exception:
+                await tg_client.send_message(backup_entity, caption)
+        else:
+            await tg_client.send_message(backup_entity, caption)
+
+        # 2. Copiar el video limpio debajo de la ficha
+        video_caption = f"▶️ **{title}** | `{imdb_id}`"
+        await tg_client.send_file(backup_entity, src_msg.media, caption=video_caption)
+        print(f"[BACKUP OK] {title} copiado a {BACKUP_CHAT_ID}", flush=True)
+        return True, "Respaldado en canal secundario"
+    except Exception as exc:
+        print(f"[BACKUP ERROR] {exc}", flush=True)
+        return False, str(exc)
+
+
 async def _publish_payload(chat_id: int, msg_id: int, meta: dict, tier: str) -> str:
     if not UBOX_API_URL:
         return "❌ Falta configurar la variable `UBOX_API_URL` en Render."
@@ -105,9 +174,21 @@ async def _publish_payload(chat_id: int, msg_id: int, meta: dict, tier: str) -> 
     status_code, result = await asyncio.to_thread(_post_ingest_sync, payload)
     print(f"[INGEST] msg={msg_id} imdb={payload['imdb_id']} tier={tier} -> HTTP {status_code}: {result}", flush=True)
 
-    if result.get("ok"):
-        return f"✅ **Publicado en U-Box**\n🎬 {result.get('title')}\n🏷️ Plan: `{tier}`\n🆔 Msg ID: `{msg_id}`"
-    return f"❌ **Error en U-Box ({status_code})**\n{result.get('error', 'Error desconocido')}"
+    if not result.get("ok"):
+        return f"❌ **Error en U-Box ({status_code})**\n{result.get('error', 'Error desconocido')}"
+
+    backup_line = ""
+    if BACKUP_CHAT_ID:
+        ok_bk, bk_msg = await _send_to_backup(chat_id, msg_id, result, tier)
+        backup_line = f"\n💾 Respaldo: {'✅ OK' if ok_bk else f'⚠️ {bk_msg}'}"
+
+    return (
+        f"✅ **Publicado en U-Box**\n"
+        f"🎬 {result.get('title')}\n"
+        f"🏷️ Plan: `{tier}`\n"
+        f"🆔 Msg ID: `{msg_id}`"
+        f"{backup_line}"
+    )
 
 
 def _tier_buttons(msg_id: int):
@@ -139,7 +220,7 @@ async def _cmd_help(event):
         "(o responde a cualquier video anterior con el enlace de IMDb).\n\n"
         "**Comandos:**\n"
         "• `/help` — Muestra esta guía\n"
-        "• `/status` — Verifica la conexión con U-Box"
+        "• `/status` — Verifica la conexión con U-Box y el respaldo"
     )
     await event.reply(help_text)
 
@@ -148,11 +229,14 @@ async def _cmd_help(event):
 async def _cmd_status(event):
     if not _is_allowed_chat(event.chat_id):
         return
+    bk_bot_status = "✅ Bot independiente activo" if (backup_client and backup_client.is_connected()) else "Mismo bot principal"
     status_text = (
         "📡 **Estado de U-Box Bridge**\n"
         f"• Chat ID actual: `{event.chat_id}`\n"
         f"• ALLOWED_CHAT_ID: `{ALLOWED_CHAT_ID or 'No restringido'}`\n"
         f"• UBOX_API_URL: `{UBOX_API_URL or '❌ NO CONFIGURADA'}`\n"
+        f"• BACKUP_CHAT_ID: `{BACKUP_CHAT_ID or 'No configurado'}`\n"
+        f"• Bot de respaldo: {bk_bot_status}\n"
         f"• Video en espera: `{pending_videos.get(event.chat_id, 'Ninguno')}`"
     )
     await event.reply(status_text)
@@ -270,7 +354,7 @@ async def _handle_callbacks(event):
             return
 
         await event.answer("Publicando en U-Box...")
-        await event.edit(f"⏳ Importando `{meta['imdb_id']}` desde TMDB y publicando en U-Box...")
+        await event.edit(f"⏳ Importando `{meta['imdb_id']}` desde TMDB y respaldando...")
         res_text = await _publish_payload(event.chat_id, msg_id, meta, tier)
         await event.edit(res_text)
 
@@ -278,8 +362,13 @@ async def _handle_callbacks(event):
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await client.start(bot_token=BOT_TOKEN)
+    if backup_client:
+        await backup_client.start(bot_token=BACKUP_BOT_TOKEN)
+        print("[BOOT] Bot de respaldo independiente conectado", flush=True)
     print("[BOOT] U-Box Stream Bridge iniciado y escuchando Telegram", flush=True)
     yield
+    if backup_client:
+        await backup_client.disconnect()
     await client.disconnect()
 
 
@@ -299,23 +388,6 @@ def verify_token(token: str | None, request: Request):
         raise HTTPException(status_code=403, detail="Token inválido")
 
 
-async def resolve_chat(chat_id: int):
-    try:
-        return await client.get_input_entity(chat_id)
-    except ValueError:
-        real_id, _ = utils.resolve_id(chat_id)
-        try:
-            res = await client(GetChannelsRequest([InputChannel(real_id, 0)]))
-            if res.chats:
-                return await client.get_input_entity(res.chats[0])
-        except Exception:
-            pass
-        raise HTTPException(
-            status_code=404,
-            detail="Canal aún no en caché. Envía un mensaje corto en tu canal de Telegram y recarga.",
-        )
-
-
 async def get_cached_message(chat_id: int, message_id: int):
     key = (chat_id, message_id)
     now = time.monotonic()
@@ -323,7 +395,7 @@ async def get_cached_message(chat_id: int, message_id: int):
     if cached and (now - cached[1]) < CACHE_TTL:
         return cached[0]
 
-    entity = await resolve_chat(chat_id)
+    entity = await _resolve_chat_for(client, chat_id)
     msg = await client.get_messages(entity, ids=message_id)
     if not msg or not msg.file:
         raise HTTPException(status_code=404, detail="Video no encontrado en Telegram")
@@ -374,7 +446,11 @@ def parse_range_header(range_header: str, file_size: int) -> tuple[int, int]:
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "connected": client.is_connected()}
+    return {
+        "status": "ok",
+        "connected": client.is_connected(),
+        "backup_bot": bool(backup_client and backup_client.is_connected()),
+    }
 
 
 @app.api_route("/stream/{chat_id}/{message_id}", methods=["GET", "HEAD"])
