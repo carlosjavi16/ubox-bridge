@@ -18,12 +18,22 @@ from telethon.tl.types import InputChannel
 
 API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
-BOT_TOKEN = os.environ["BOT_TOKEN"]
+BOT_TOKEN = os.environ["BOT_TOKEN"].strip()
 STREAM_SECRET = os.environ["STREAM_SECRET"]
 ALLOWED_CHAT_ID = os.environ.get("ALLOWED_CHAT_ID", "").strip()
 UBOX_API_URL = os.environ.get("UBOX_API_URL", "").strip().rstrip("/")
 BACKUP_CHAT_ID = os.environ.get("BACKUP_CHAT_ID", "").strip()
 BACKUP_BOT_TOKEN = os.environ.get("BACKUP_BOT_TOKEN", "").strip()
+
+# Acepta tokens separados por coma (o salto de línea), limpia espacios y evita duplicados
+_raw_extra = os.environ.get("EXTRA_BOT_TOKENS", "")
+EXTRA_BOT_TOKENS: list[str] = []
+_seen_tokens = {BOT_TOKEN}
+for _tok in re.split(r"[,\n]+", _raw_extra):
+    _tok = _tok.strip()
+    if _tok and _tok not in _seen_tokens:
+        EXTRA_BOT_TOKENS.append(_tok)
+        _seen_tokens.add(_tok)
 
 CHUNK_SIZE = 512 * 1024  # 512 KiB (múltiplo exacto de 4096 bytes)
 CACHE_TTL = 900  # 15 minutos
@@ -34,11 +44,31 @@ TIER_RE = re.compile(r"\b(free|medium|premium)\b", re.IGNORECASE)
 
 client = TelegramClient(MemorySession(), API_ID, API_HASH)
 backup_client = TelegramClient(MemorySession(), API_ID, API_HASH) if BACKUP_BOT_TOKEN else None
-message_cache: dict[tuple[int, int], tuple[object, float]] = {}
+
+# Pool de bots para streaming: bot principal (#0) + todos los de EXTRA_BOT_TOKENS
+stream_pool: list[tuple[TelegramClient, str]] = [(client, BOT_TOKEN)]
+for _tok in EXTRA_BOT_TOKENS:
+    stream_pool.append((TelegramClient(MemorySession(), API_ID, API_HASH), _tok))
+
+_pool_index = 0
+# Caché por (bot_idx, chat_id, message_id) porque cada bot tiene su propia referencia de archivo
+message_cache: dict[tuple[int, int, int], tuple[object, float]] = {}
 
 # Memoria temporal para flujo interactivo (por chat)
 pending_videos: dict[int, int] = {}  # chat_id -> último message_id de video sin IMDb
 pending_jobs: dict[tuple[int, int], dict] = {}  # (chat_id, msg_id) -> payload listo para publicar
+
+
+def _next_stream_client() -> tuple[int, TelegramClient]:
+    global _pool_index
+    connected = [
+        (idx, c) for idx, (c, _) in enumerate(stream_pool) if c.is_connected()
+    ]
+    if not connected:
+        return 0, client
+    choice = connected[_pool_index % len(connected)]
+    _pool_index = (_pool_index + 1) % len(connected)
+    return choice
 
 
 def _is_allowed_chat(chat_id: int) -> bool:
@@ -220,7 +250,7 @@ async def _cmd_help(event):
         "(o responde a cualquier video anterior con el enlace de IMDb).\n\n"
         "**Comandos:**\n"
         "• `/help` — Muestra esta guía\n"
-        "• `/status` — Verifica la conexión con U-Box y el respaldo"
+        "• `/status` — Verifica la conexión con U-Box, respaldo y pool de bots"
     )
     await event.reply(help_text)
 
@@ -229,6 +259,7 @@ async def _cmd_help(event):
 async def _cmd_status(event):
     if not _is_allowed_chat(event.chat_id):
         return
+    active_workers = sum(1 for c, _ in stream_pool if c.is_connected())
     bk_bot_status = "✅ Bot independiente activo" if (backup_client and backup_client.is_connected()) else "Mismo bot principal"
     status_text = (
         "📡 **Estado de U-Box Bridge**\n"
@@ -237,6 +268,7 @@ async def _cmd_status(event):
         f"• UBOX_API_URL: `{UBOX_API_URL or '❌ NO CONFIGURADA'}`\n"
         f"• BACKUP_CHAT_ID: `{BACKUP_CHAT_ID or 'No configurado'}`\n"
         f"• Bot de respaldo: {bk_bot_status}\n"
+        f"• Pool de streaming: `{active_workers}/{len(stream_pool)}` bots activos\n"
         f"• Video en espera: `{pending_videos.get(event.chat_id, 'Ninguno')}`"
     )
     await event.reply(status_text)
@@ -361,15 +393,28 @@ async def _handle_callbacks(event):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    await client.start(bot_token=BOT_TOKEN)
+    for idx, (tg_client, token) in enumerate(stream_pool):
+        try:
+            await tg_client.start(bot_token=token)
+            print(f"[BOOT] Stream bot #{idx} conectado", flush=True)
+        except Exception as exc:
+            print(f"[BOOT ERROR] Stream bot #{idx} falló: {exc}", flush=True)
+
     if backup_client:
-        await backup_client.start(bot_token=BACKUP_BOT_TOKEN)
-        print("[BOOT] Bot de respaldo independiente conectado", flush=True)
-    print("[BOOT] U-Box Stream Bridge iniciado y escuchando Telegram", flush=True)
+        try:
+            await backup_client.start(bot_token=BACKUP_BOT_TOKEN)
+            print("[BOOT] Bot de respaldo independiente conectado", flush=True)
+        except Exception as exc:
+            print(f"[BOOT ERROR] Bot de respaldo falló: {exc}", flush=True)
+
+    active = sum(1 for c, _ in stream_pool if c.is_connected())
+    print(f"[BOOT] U-Box Stream Bridge iniciado ({active}/{len(stream_pool)} bots activos)", flush=True)
     yield
     if backup_client:
         await backup_client.disconnect()
-    await client.disconnect()
+    for tg_client, _ in stream_pool:
+        if tg_client.is_connected():
+            await tg_client.disconnect()
 
 
 app = FastAPI(title="U-Box Stream Bridge", lifespan=lifespan)
@@ -388,15 +433,15 @@ def verify_token(token: str | None, request: Request):
         raise HTTPException(status_code=403, detail="Token inválido")
 
 
-async def get_cached_message(chat_id: int, message_id: int):
-    key = (chat_id, message_id)
+async def get_cached_message(bot_idx: int, tg_client: TelegramClient, chat_id: int, message_id: int):
+    key = (bot_idx, chat_id, message_id)
     now = time.monotonic()
     cached = message_cache.get(key)
     if cached and (now - cached[1]) < CACHE_TTL:
         return cached[0]
 
-    entity = await _resolve_chat_for(client, chat_id)
-    msg = await client.get_messages(entity, ids=message_id)
+    entity = await _resolve_chat_for(tg_client, chat_id)
+    msg = await tg_client.get_messages(entity, ids=message_id)
     if not msg or not msg.file:
         raise HTTPException(status_code=404, detail="Video no encontrado en Telegram")
 
@@ -446,9 +491,12 @@ def parse_range_header(range_header: str, file_size: int) -> tuple[int, int]:
 
 @app.get("/health")
 async def health():
+    active_workers = sum(1 for c, _ in stream_pool if c.is_connected())
     return {
         "status": "ok",
         "connected": client.is_connected(),
+        "pool_active": active_workers,
+        "pool_total": len(stream_pool),
         "backup_bot": bool(backup_client and backup_client.is_connected()),
     }
 
@@ -465,7 +513,8 @@ async def stream_video(
     if ALLOWED_CHAT_ID and str(chat_id) != ALLOWED_CHAT_ID:
         raise HTTPException(status_code=403, detail="Canal no autorizado")
 
-    msg = await get_cached_message(chat_id, message_id)
+    bot_idx, tg_client = _next_stream_client()
+    msg = await get_cached_message(bot_idx, tg_client, chat_id, message_id)
     file_size = msg.file.size
     mime_type = detect_mime_type(msg)
     range_header = request.headers.get("range")
@@ -495,7 +544,7 @@ async def stream_video(
         skip = start - aligned_offset
         remaining = content_length
 
-        async for chunk in client.iter_download(
+        async for chunk in tg_client.iter_download(
             msg.media,
             offset=aligned_offset,
             request_size=CHUNK_SIZE,
