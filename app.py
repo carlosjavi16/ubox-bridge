@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import hmac
 import html
 import json
@@ -17,7 +18,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response, StreamingResponse
 from telethon import Button, TelegramClient, events, utils
-from telethon.errors import FloodWaitError
+from telethon.errors import FileReferenceExpiredError, FloodWaitError
 from telethon.sessions import MemorySession, StringSession
 from telethon.tl.functions.channels import GetChannelsRequest
 from telethon.tl.types import DocumentAttributeVideo, InputChannel, PeerChannel, PeerChat
@@ -29,16 +30,23 @@ API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
 BOT_TOKEN = os.environ["BOT_TOKEN"].strip()
 STREAM_SECRET = os.environ["STREAM_SECRET"]
+STREAM_SIGNING_SECRET = os.environ.get("STREAM_SIGNING_SECRET", "").strip() or STREAM_SECRET
+REQUIRE_SIGNED_STREAM = os.environ.get("REQUIRE_SIGNED_STREAM", "").strip().lower() in ("1", "true", "yes")
 ALLOWED_CHAT_ID = os.environ.get("ALLOWED_CHAT_ID", "").strip()
+ALLOWED_CHAT_IDS = {c.strip() for c in ALLOWED_CHAT_ID.split(",") if c.strip()}
+CORS_ALLOWED_ORIGINS = [o.strip() for o in os.environ.get("CORS_ALLOWED_ORIGINS", "").split(",") if o.strip()]
 UBOX_API_URL = os.environ.get("UBOX_API_URL", "").strip().rstrip("/")
 BACKUP_CHAT_ID = os.environ.get("BACKUP_CHAT_ID", "").strip()
+if ALLOWED_CHAT_IDS and BACKUP_CHAT_ID:
+    ALLOWED_CHAT_IDS.add(BACKUP_CHAT_ID)
 BACKUP_BOT_TOKEN = os.environ.get("BACKUP_BOT_TOKEN", "").strip()
 
 # Bot 24/7 de IMDb y búsqueda (opcional para no romper el arranque si falta)
 CONTROL_BOT_TOKEN = os.environ.get("CONTROL_BOT_TOKEN", "").strip()
 USER_SESSION_STRING = os.environ.get("USER_SESSION_STRING", "").strip()
 CONTROL_ALLOWED_CHAT_ID = os.environ.get("CONTROL_ALLOWED_CHAT_ID", "").strip()
-DEST_CHAT_ID = int(os.environ.get("DEST_CHAT_ID") or ALLOWED_CHAT_ID or 0)
+_first_allowed_chat = ALLOWED_CHAT_ID.split(",")[0].strip() if ALLOWED_CHAT_ID else ""
+DEST_CHAT_ID = int(os.environ.get("DEST_CHAT_ID") or _first_allowed_chat or 0)
 
 DEFAULT_SEARCH_CHANNELS = [
     -1001618981774,  # Películas ⚔️
@@ -148,6 +156,8 @@ control_pending_single_upload: dict[int, dict] = {}
 control_pending_series_plan: dict[int, dict] = {}
 pending_search_results: dict[str, dict] = {}
 pending_series_search: dict[str, dict] = {}
+pending_manual_prompts: dict[str, dict] = {}
+control_pending_manual_search: dict[int, dict] = {}
 pending_confirmations: dict[str, dict] = {}
 pending_copy_helpers: dict[str, str] = {}
 delivered_records: list[dict] = []
@@ -179,9 +189,9 @@ def _next_stream_client() -> tuple[int, TelegramClient]:
 
 
 def _is_allowed_chat(chat_id: int) -> bool:
-    if not ALLOWED_CHAT_ID:
+    if not ALLOWED_CHAT_IDS:
         return True
-    return str(chat_id) == ALLOWED_CHAT_ID
+    return str(chat_id) in ALLOWED_CHAT_IDS
 
 
 def _is_control_allowed(chat_id: int | None) -> bool:
@@ -311,8 +321,8 @@ def _parse_episode_info(text: str, filename: str = "", allow_leading_num: bool =
             ep = int(m_ep.group(1))
             if 0 < ep < 1000:
                 m_s = SEASON_ONLY_RE.search(src)
-                s = int(m_s.group(1)) if m_s else 1
-                return max(1, s), ep
+                s = max(1, int(m_s.group(1))) if m_s else None
+                return s, ep
 
     if allow_leading_num and filename:
         stem = os.path.splitext(filename)[0]
@@ -321,8 +331,8 @@ def _parse_episode_info(text: str, filename: str = "", allow_leading_num: bool =
             num = int(m_lead.group(1))
             if 0 < num < 500 and not (1900 <= num <= 2099):
                 m_s = SEASON_ONLY_RE.search(f"{text} {stem}")
-                s = int(m_s.group(1)) if m_s else 1
-                return max(1, s), num
+                s = max(1, int(m_s.group(1))) if m_s else None
+                return s, num
 
     for src in (text or "", filename or ""):
         m_e_tok = re.search(r"(?:^|[\s._\-])E(\d{1,3})(?:$|[\s._\-])", src, re.IGNORECASE)
@@ -330,15 +340,28 @@ def _parse_episode_info(text: str, filename: str = "", allow_leading_num: bool =
             ep = int(m_e_tok.group(1))
             if 0 < ep < 1000:
                 m_s_tok = re.search(r"(?:^|[\s._\-])[ST](\d{1,2})(?:$|[\s._\-])", src, re.IGNORECASE)
-                s = int(m_s_tok.group(1)) if m_s_tok else 1
-                return max(1, s), ep
+                s = max(1, int(m_s_tok.group(1))) if m_s_tok else None
+                return s, ep
+
+    if allow_leading_num and filename:
+        stem = os.path.splitext(filename)[0]
+        m_tail = re.search(r"(?:[\s._\-])0*(\d{1,3})$", stem)
+        if m_tail:
+            num = int(m_tail.group(1))
+            if 0 < num < 500 and num not in (240, 360, 480):
+                m_s = SEASON_ONLY_RE.search(f"{text} {stem}")
+                s = max(1, int(m_s.group(1))) if m_s else None
+                return s, num
 
     return None, None
 
 
 def _parse_start_season_episode(text: str) -> tuple[int, int]:
     s, e = _parse_episode_info(text, "", allow_leading_num=False)
-    if s is not None and e is not None:
+    if e is not None:
+        if s is None:
+            m_s = SEASON_ONLY_RE.search(text or "")
+            s = max(1, int(m_s.group(1))) if m_s else 1
         return s, e
     m_s = SEASON_ONLY_RE.search(text or "")
     if m_s:
@@ -880,9 +903,7 @@ async def _handle_channel_updates(event):
             )
             return
 
-        season, episode = _extract_episode(text)
-        if season is None:
-            season, episode = _extract_episode(filename)
+        season, episode = _parse_episode_info(text, filename, allow_leading_num=True)
 
         queue = pending_queue.setdefault(event.chat_id, [])
         if not any(it["msg_id"] == msg.id for it in queue):
@@ -914,9 +935,17 @@ async def _handle_channel_updates(event):
         start_season = meta.get("season") or 1
         start_ep = meta.get("episode") or 1
         assigned = []
+        ordered_queue = sorted(
+            queue,
+            key=lambda it: (
+                it["season"] if it["season"] is not None else start_season,
+                it["episode"] if it["episode"] is not None else 999999,
+                it["msg_id"],
+            ),
+        )
         next_ep = start_ep
 
-        for item in queue:
+        for item in ordered_queue:
             s = item["season"] if item["season"] is not None else start_season
             e = item["episode"] if item["episode"] is not None else next_ep
             if item["episode"] is None:
@@ -953,7 +982,7 @@ async def _handle_channel_updates(event):
         replied = await event.get_reply_message()
         if _is_video_message(replied):
             fname = replied.file.name or f"video_{replied.id}.mp4"
-            s, e = _extract_episode(fname)
+            s, e = _parse_episode_info(replied.raw_text or "", fname, allow_leading_num=True)
             target_item = {"msg_id": replied.id, "name": fname, "season": s, "episode": e}
 
     if not target_item:
@@ -968,8 +997,8 @@ async def _handle_channel_updates(event):
         )
         return
 
-    if "season" not in meta and target_item.get("season"):
-        meta["season"] = target_item["season"]
+    if "season" not in meta and target_item.get("episode") is not None:
+        meta["season"] = target_item.get("season") or 1
         meta["episode"] = target_item["episode"]
 
     if "tier" in meta:
@@ -1821,8 +1850,8 @@ async def _process_manual_single_247(chat_id: int, entry: dict):
     fname = msg.file.name or f"video_{msg.id}.mp4"
     clean_imdb = _extract_clean_imdb(entry.get("imdb") or entry.get("raw_text"))
     tier = entry.get("tier")
-    s_det, e_det = _parse_episode_info(entry.get("raw_text") or "", fname, allow_leading_num=True)
-    s_use = entry.get("s_num") or s_det or 0
+    s_det, e_det = _parse_episode_info(entry.get("raw_text") or "", fname, allow_leading_num=False)
+    s_use = entry.get("s_num") or s_det or (1 if e_det else 0)
     e_use = entry.get("e_num") or e_det or 0
     ep_val = entry.get("forced_ep") or _format_ep_code(s_use if s_use else None, e_use if e_use else None)
     title = os.path.splitext(_clean_filename(fname, msg.id))[0]
@@ -2081,21 +2110,38 @@ async def _run_imdb_search_flow(
     imdb_id: str | None,
     manual_title: str | None = None,
     force_movie_mode: bool = False,
+    manual_year: int | None = None,
+    manual_is_series: bool | None = None,
 ):
     _trim_control_caches()
     lang_pref = chat_lang_pref.get(event.chat_id, "ask")
     clean_imdb = _extract_clean_imdb(imdb_id)
     preview_title = _extract_title_from_tg_preview(getattr(event, "message", None))
 
-    if clean_imdb:
+    if manual_title:
+        titles = [manual_title]
+        year = manual_year
+        is_series = bool(manual_is_series)
+        imdb_note = f" (`{clean_imdb}`)" if clean_imdb else ""
+        status = await event.reply(f"🔎 Buscando **{manual_title}**{imdb_note} en {len(SEARCH_CHANNELS)} canales...")
+    elif clean_imdb:
         status = await event.reply(f"🔎 Consultando `{clean_imdb}` en IMDb (ES + EN)...")
         titles, year, is_series = await _resolve_imdb_info(clean_imdb, preview_title=preview_title)
         if not titles:
-            await status.edit(f"❌ No pude obtener el título para `{clean_imdb}`.")
+            mtok = uuid.uuid4().hex[:8]
+            pending_manual_prompts[mtok] = {
+                "imdb_id": clean_imdb,
+                "year": None,
+                "is_series": False,
+                "force_movie_mode": force_movie_mode,
+            }
+            await status.edit(
+                f"❌ No pude obtener el título para `{clean_imdb}`.",
+                buttons=[[Button.inline("🔎 Buscar manualmente por nombre", data=f"ubox_manual:{mtok}".encode())]],
+            )
             return
     else:
-        titles, year, is_series = ([manual_title] if manual_title else []), None, False
-        status = await event.reply(f"🔎 Buscando **{manual_title}** en {len(SEARCH_CHANNELS)} canales...")
+        return
 
     primary_title = titles[0]
     titles_display = " / ".join(titles)
@@ -2150,6 +2196,9 @@ async def _run_imdb_search_flow(
                 ])
             season_btns.append([
                 Button.inline("🎬 Ver como Top 5", data=f"ubox_ser:{token}:top5".encode()),
+                Button.inline("🔎 Buscar otro nombre", data=f"ubox_ser:{token}:manual".encode()),
+            ])
+            season_btns.append([
                 Button.inline("❌ Cancelar", data=f"ubox_ser:{token}:cancel".encode()),
             ])
 
@@ -2167,9 +2216,17 @@ async def _run_imdb_search_flow(
         return
 
     if not top5:
+        mtok = uuid.uuid4().hex[:8]
+        pending_manual_prompts[mtok] = {
+            "imdb_id": clean_imdb,
+            "year": year,
+            "is_series": is_series,
+            "force_movie_mode": force_movie_mode,
+        }
         await status.edit(
             f"😕 No encontré videos para **{titles_display}{year_txt}** en los {len(SEARCH_CHANNELS)} canales activos.\n"
-            "*(Si te acabas de unir a un canal nuevo, usa `/escanear` y vuelve a enviar el IMDb)*"
+            "*(Si te acabas de unir a un canal nuevo, usa `/escanear` o prueba con otro nombre)*",
+            buttons=[[Button.inline("🔎 Buscar otro nombre", data=f"ubox_manual:{mtok}".encode())]],
         )
         return
 
@@ -2197,7 +2254,13 @@ async def _run_imdb_search_flow(
     lines.append("\n👇 **Elige el número para publicar:**")
     await status.edit(
         "\n".join(lines),
-        buttons=[num_buttons, [Button.inline("❌ Cancelar", data=f"ubox_pick:{token}:cancel".encode())]],
+        buttons=[
+            num_buttons,
+            [
+                Button.inline("🔎 Buscar otro nombre", data=f"ubox_pick:{token}:manual".encode()),
+                Button.inline("❌ Cancelar", data=f"ubox_pick:{token}:cancel".encode()),
+            ],
+        ],
     )
 
 
@@ -2569,6 +2632,22 @@ def _register_control_handlers(bot_cli: TelegramClient):
                 await event.answer("Cambiando a Top 5...")
                 await _run_imdb_search_flow(event, imdb_id=bundle["imdb_id"], force_movie_mode=True)
                 return
+            if choice == "manual":
+                control_pending_manual_search[event.chat_id] = {
+                    "imdb_id": bundle.get("imdb_id"),
+                    "year": bundle.get("year"),
+                    "is_series": True,
+                    "force_movie_mode": False,
+                }
+                control_chat_state[event.chat_id] = "awaiting_manual_query"
+                imdb_txt = f"\nMantendré el IMDb `{bundle['imdb_id']}` para publicarlo." if bundle.get("imdb_id") else ""
+                await event.edit(
+                    "🔎 **Búsqueda manual en canales**\n"
+                    f"Escribe el nombre exacto o palabras clave (ej. `{bundle.get('title', 'Nombre')} {bundle.get('year') or ''}`)."
+                    f"{imdb_txt}"
+                )
+                await event.answer("Escribe el nombre")
+                return
 
             if choice == "all":
                 sel = sorted(bundle["seasons"].keys())
@@ -2606,6 +2685,23 @@ def _register_control_handlers(bot_cli: TelegramClient):
             )
             return
 
+        if head == "ubox_manual" and len(parts) == 2:
+            mtok = parts[1]
+            ctx = pending_manual_prompts.pop(mtok, None)
+            if not ctx:
+                await event.answer("Esta búsqueda ya expiró.", alert=True)
+                return
+            control_pending_manual_search[event.chat_id] = ctx
+            control_chat_state[event.chat_id] = "awaiting_manual_query"
+            imdb_txt = f"\nMantendré el IMDb `{ctx['imdb_id']}` para publicarlo." if ctx.get("imdb_id") else ""
+            await event.edit(
+                "🔎 **Búsqueda manual en canales**\n"
+                "Escribe el nombre exacto o palabras clave (ej. `It 2017` o `Eso`)."
+                f"{imdb_txt}"
+            )
+            await event.answer("Escribe el nombre")
+            return
+
         if head == "ubox_pick" and len(parts) == 3:
             _, token, choice = parts
             bundle = pending_search_results.pop(token, None)
@@ -2615,6 +2711,22 @@ def _register_control_handlers(bot_cli: TelegramClient):
             if choice == "cancel":
                 await event.edit(f"❌ Búsqueda cancelada para **{bundle['title']}**.")
                 await event.answer("Cancelada")
+                return
+            if choice == "manual":
+                control_pending_manual_search[event.chat_id] = {
+                    "imdb_id": bundle.get("imdb_id"),
+                    "year": bundle.get("year"),
+                    "is_series": False,
+                    "force_movie_mode": False,
+                }
+                control_chat_state[event.chat_id] = "awaiting_manual_query"
+                imdb_txt = f"\nMantendré el IMDb `{bundle['imdb_id']}` para publicarlo." if bundle.get("imdb_id") else ""
+                await event.edit(
+                    "🔎 **Búsqueda manual en canales**\n"
+                    f"Escribe el nombre exacto o palabras clave (ej. `It 2017` o `Eso`)."
+                    f"{imdb_txt}"
+                )
+                await event.answer("Escribe el nombre")
                 return
 
             idx = int(choice)
@@ -2795,6 +2907,19 @@ def _register_control_handlers(bot_cli: TelegramClient):
         if (not msg or not msg.file) and not text.startswith("/") and text:
             clean_imdb = _extract_clean_imdb(text)
 
+            if state == "awaiting_manual_query":
+                ctx = control_pending_manual_search.pop(event.chat_id, None) or {}
+                control_chat_state.pop(event.chat_id, None)
+                await _run_imdb_search_flow(
+                    event,
+                    imdb_id=ctx.get("imdb_id"),
+                    manual_title=text,
+                    force_movie_mode=bool(ctx.get("force_movie_mode")),
+                    manual_year=ctx.get("year"),
+                    manual_is_series=ctx.get("is_series"),
+                )
+                return
+
             if state == "awaiting_single_imdb":
                 if not clean_imdb:
                     await event.reply("⚠️ Envíame un enlace o código IMDb válido (ej. `tt5727208`).")
@@ -2874,6 +2999,10 @@ def _register_control_handlers(bot_cli: TelegramClient):
                             "e_num": e_use,
                         })
                 else:
+                    parsed.sort(key=lambda x: (
+                        [int(p) if p.isdigit() else p.lower() for p in re.split(r"(\d+)", x["clean_base"])],
+                        x["msg"].id,
+                    ))
                     for offset, pe in enumerate(parsed):
                         final_items.append({
                             "msg": pe["msg"],
@@ -2916,6 +3045,10 @@ def _register_control_handlers(bot_cli: TelegramClient):
                     return
 
                 await _run_imdb_search_flow(event, imdb_id=clean_imdb)
+                return
+
+            if not event.is_reply and state is None:
+                await _run_imdb_search_flow(event, imdb_id=None, manual_title=text)
                 return
 
         if text.startswith("/"):
@@ -2996,7 +3129,7 @@ app = FastAPI(title="U-Box Stream Bridge + 24/7 Control Bot", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=CORS_ALLOWED_ORIGINS or ["*"],
     allow_methods=["GET", "HEAD", "POST", "OPTIONS"],
     allow_headers=["*"],
 )
@@ -3006,6 +3139,30 @@ def verify_token(token: str | None, request: Request):
     provided = token or request.headers.get("X-Stream-Token") or request.headers.get("X-Stream-Secret") or ""
     if not provided or not hmac.compare_digest(provided, STREAM_SECRET):
         raise HTTPException(status_code=403, detail="Token inválido")
+
+
+def verify_stream_token(token: str | None, chat_id: int, message_id: int, request: Request):
+    provided = (token or request.headers.get("X-Stream-Token") or request.headers.get("X-Stream-Secret") or "").strip()
+    if not provided:
+        raise HTTPException(status_code=403, detail="Token inválido")
+
+    if ":" in provided:
+        exp_str, sig = provided.split(":", 1)
+        try:
+            exp = int(exp_str)
+        except ValueError:
+            raise HTTPException(status_code=403, detail="Token inválido")
+        if exp < int(time.time()):
+            raise HTTPException(status_code=403, detail="Token expirado")
+        payload = f"{chat_id}:{message_id}:{exp}".encode("utf-8")
+        expected_sig = hmac.new(STREAM_SIGNING_SECRET.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+        if hmac.compare_digest(sig, expected_sig):
+            return
+        raise HTTPException(status_code=403, detail="Token inválido")
+
+    if not REQUIRE_SIGNED_STREAM and hmac.compare_digest(provided, STREAM_SECRET):
+        return
+    raise HTTPException(status_code=403, detail="Token inválido")
 
 
 async def _cleanup_staged_messages(msg_ids: list[int]):
@@ -3196,7 +3353,13 @@ async def worker_fail(job_id: str, request: Request, token: str | None = Query(d
 
 
 # --- Streaming HTTP ---
-async def get_cached_message(bot_idx: int, tg_client: TelegramClient, chat_id: int, message_id: int):
+async def get_cached_message(
+    bot_idx: int,
+    tg_client: TelegramClient,
+    chat_id: int,
+    message_id: int,
+    force_refresh: bool = False,
+):
     key = (bot_idx, chat_id, message_id)
     now = time.monotonic()
 
@@ -3205,9 +3368,10 @@ async def get_cached_message(bot_idx: int, tg_client: TelegramClient, chat_id: i
         for k in expired:
             message_cache.pop(k, None)
 
-    cached = message_cache.get(key)
-    if cached and (now - cached[1]) < CACHE_TTL:
-        return cached[0]
+    if not force_refresh:
+        cached = message_cache.get(key)
+        if cached and (now - cached[1]) < CACHE_TTL:
+            return cached[0]
 
     entity = await _resolve_chat_for(tg_client, chat_id)
     msg = await tg_client.get_messages(entity, ids=message_id)
@@ -3282,9 +3446,9 @@ async def stream_video(
     request: Request,
     token: str | None = Query(default=None),
 ):
-    verify_token(token, request)
+    verify_stream_token(token, chat_id, message_id, request)
 
-    if ALLOWED_CHAT_ID and str(chat_id) != ALLOWED_CHAT_ID:
+    if not _is_allowed_chat(chat_id):
         raise HTTPException(status_code=403, detail="Canal no autorizado")
 
     bot_idx, tg_client = _next_stream_client()
@@ -3314,27 +3478,53 @@ async def stream_video(
         return Response(status_code=status_code, media_type=mime_type, headers=headers)
 
     async def video_generator():
-        aligned_offset = (start // CHUNK_SIZE) * CHUNK_SIZE
-        skip = start - aligned_offset
-        remaining = content_length
+        cur_idx, cur_client, cur_msg = bot_idx, tg_client, msg
+        sent = 0
+        retries = 0
 
-        async for chunk in tg_client.iter_download(
-            msg.media,
-            offset=aligned_offset,
-            request_size=CHUNK_SIZE,
-        ):
-            if skip > 0:
-                chunk = chunk[skip:]
-                skip = 0
-            if not chunk:
-                continue
-            if len(chunk) > remaining:
-                yield chunk[:remaining]
+        while sent < content_length:
+            cur_pos = start + sent
+            aligned_offset = (cur_pos // CHUNK_SIZE) * CHUNK_SIZE
+            skip = cur_pos - aligned_offset
+            remaining = content_length - sent
+
+            try:
+                async for chunk in cur_client.iter_download(
+                    cur_msg.media,
+                    offset=aligned_offset,
+                    request_size=CHUNK_SIZE,
+                ):
+                    if skip > 0:
+                        chunk = chunk[skip:]
+                        skip = 0
+                    if not chunk:
+                        continue
+                    if len(chunk) > remaining:
+                        out = chunk[:remaining]
+                        yield out
+                        sent += len(out)
+                        break
+                    yield chunk
+                    sent += len(chunk)
+                    remaining -= len(chunk)
+                    if remaining <= 0:
+                        break
                 break
-            yield chunk
-            remaining -= len(chunk)
-            if remaining <= 0:
-                break
+            except FileReferenceExpiredError:
+                if retries >= 2:
+                    raise
+                retries += 1
+                message_cache.pop((cur_idx, chat_id, message_id), None)
+                cur_msg = await get_cached_message(cur_idx, cur_client, chat_id, message_id, force_refresh=True)
+            except FloodWaitError as fw:
+                if retries >= 2 or fw.seconds > 10:
+                    raise
+                retries += 1
+                if len(stream_pool) > 1:
+                    cur_idx, cur_client = _next_stream_client()
+                    cur_msg = await get_cached_message(cur_idx, cur_client, chat_id, message_id, force_refresh=True)
+                else:
+                    await asyncio.sleep(min(fw.seconds, 5))
 
     return StreamingResponse(
         video_generator(),
