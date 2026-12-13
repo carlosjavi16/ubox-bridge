@@ -1,7 +1,10 @@
 import asyncio
+import html
 import os
 import re
 import time
+import urllib.parse
+import urllib.request
 import uuid
 
 from telethon import Button, TelegramClient, events, utils as tg_utils
@@ -16,6 +19,101 @@ import utils
 
 _pending_filter_input: dict[int, str] = {}
 PACKS_PER_PAGE = 3
+CUEVANA_BASE_URL = os.environ.get("CUEVANA_BASE_URL", "https://cuevana3n.pro").strip().rstrip("/")
+
+
+def _cuevana_fetch_html_sync(url: str, referer: str | None = None) -> str:
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "Accept-Language": "es-ES,es;q=0.9,en;q=0.8",
+    }
+    if referer:
+        headers["Referer"] = referer
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return resp.read().decode("utf-8", errors="replace")
+
+
+def _cuevana_search_sync(query: str) -> list[dict]:
+    search_url = f"{CUEVANA_BASE_URL}/explorar?s={urllib.parse.quote_plus(query)}"
+    page = _cuevana_fetch_html_sync(search_url)
+    items = []
+    seen = set()
+    pattern = re.compile(
+        r'<div class="movie-item">\s*<a href="(https?://[^"]+/(pelicula|serie)/[^"]+)"[^>]*>.*?'
+        r'(?:<span class="year[^"]*">(\d{4})</span>.*?)?'
+        r'<div class="item-detail"><p>([^<]+)</p>',
+        re.IGNORECASE | re.DOTALL,
+    )
+    for m in pattern.finditer(page):
+        url, kind, year, title = m.group(1), m.group(2).lower(), m.group(3) or "", html.unescape(m.group(4)).strip()
+        if url in seen:
+            continue
+        seen.add(url)
+        items.append({"url": url, "kind": kind, "year": year, "title": title})
+        if len(items) >= 5:
+            break
+    return items
+
+
+def _cuevana_servers_sync(page_url: str) -> tuple[str, list[dict]]:
+    page = _cuevana_fetch_html_sync(page_url, referer=CUEVANA_BASE_URL)
+    m_title = re.search(r"<h1[^>]*>([^<]+)</h1>", page, re.IGNORECASE)
+    title = html.unescape(m_title.group(1)).strip() if m_title else page_url.rsplit("/", 1)[-1]
+    servers = []
+    tab_re = re.compile(
+        r'<li class="tab-video-item">.*?<div class="tab-item-name">\s*([^<\n]+).*?<ul>(.*?)</ul>',
+        re.IGNORECASE | re.DOTALL,
+    )
+    srv_re = re.compile(
+        r'<li[^>]+data-server="([^"]+)"[^>]*>\s*<span>([^<]+)</span>',
+        re.IGNORECASE | re.DOTALL,
+    )
+    for tm in tab_re.finditer(page):
+        lang = html.unescape(re.sub(r"\s+", " ", tm.group(1))).strip()
+        ul_html = tm.group(2)
+        for sm in srv_re.finditer(ul_html):
+            srv_url = html.unescape(sm.group(1)).strip()
+            srv_name = html.unescape(sm.group(2)).strip()
+            if srv_url:
+                servers.append({"lang": lang, "server": srv_name, "url": srv_url})
+    return title, servers
+
+
+async def _run_cuevana_search_flow(event, query: str, imdb_id: str | None = None, edit_msg=None):
+    clean_imdb = utils.extract_clean_imdb(imdb_id)
+    msg_box = edit_msg or await event.reply(f"🌐 Buscando **{query}** en Cuevana...")
+    if edit_msg:
+        await msg_box.edit(f"🌐 Buscando **{query}** en Cuevana...")
+    try:
+        results = await asyncio.to_thread(_cuevana_search_sync, query)
+    except Exception as exc:
+        await msg_box.edit(f"❌ Error consultando Cuevana: `{exc}`")
+        return
+
+    if not results:
+        await msg_box.edit(f"😕 No encontré **{query}** en Cuevana.")
+        return
+
+    ctok = uuid.uuid4().hex[:8]
+    state.pending_cuevana_search[ctok] = {
+        "chat_id": event.chat_id,
+        "imdb_id": clean_imdb,
+        "items": results,
+    }
+    lines = [f"🌐 **Resultados en Cuevana para {query}**" + (f" (`{clean_imdb}`)" if clean_imdb else "") + "\n"]
+    num_btns = []
+    for idx, it in enumerate(results, start=1):
+        kind_tag = "📺 Serie" if it["kind"] == "serie" else "🎬 Película"
+        yr = f" ({it['year']})" if it["year"] else ""
+        lines.append(f"**{idx}.** {kind_tag} **{it['title']}**{yr}")
+        num_btns.append(Button.inline(str(idx), data=f"cue_pick:{ctok}:{idx - 1}".encode()))
+
+    lines.append("\n👇 **Elige el número para ver idiomas y servidores:**")
+    await msg_box.edit(
+        "\n".join(lines),
+        buttons=[num_btns, [Button.inline("❌ Cancelar", data=f"cue_pick:{ctok}:cancel".encode())]],
+    )
 
 
 # =========================================================
@@ -645,7 +743,7 @@ def _control_help_text(chat_id: int) -> str:
         "• `/eliminar tt...` o `/eliminar tt... T2` borra de Uneflix y del canal de respaldo.\n\n"
         f"• Colab Worker: **{colab_lbl}** | Pendientes: `{pending_conv}`\n"
         f"• Metadatos: `{meta_lbl}` | Idioma: `{pref}` | Canales: `{len(state.SEARCH_CHANNELS)}`\n\n"
-        "**Comandos:** `/help` | `/buscar` | `/eliminar` | `/canales` | `/escanear` | `/pendientes` | `/idioma` | `/status` | `/testcanal` | `/limpiar`"
+        "**Comandos:** `/help` | `/buscar` | `/cuevana` | `/eliminar` | `/canales` | `/escanear` | `/pendientes` | `/idioma` | `/status` | `/testcanal` | `/limpiar`"
     )
 
 
@@ -1053,7 +1151,10 @@ async def _run_imdb_search_flow(
             "force_movie_mode": force_movie_mode,
             "batch_step": batch_step,
         }
-        btns = [[Button.inline("🔎 Buscar otro nombre", data=f"ubox_manual:{mtok}".encode())]]
+        btns = [
+            [Button.inline("🔎 Buscar otro nombre", data=f"ubox_manual:{mtok}".encode())],
+            [Button.inline("🌐 Buscar en Cuevana", data=f"ubox_cue:{mtok}".encode())],
+        ]
         if batch_step is not None:
             btns.append([
                 Button.inline("⏭️ Anotar faltante y seguir", data=f"imdbbatch:skipnf:{mtok}".encode()),
@@ -1091,12 +1192,21 @@ async def _run_imdb_search_flow(
         num_buttons.append(Button.inline(str(idx), data=f"ubox_pick:{token}:{idx - 1}".encode()))
 
     cancel_lbl = "⏭️ Saltar (No convence)" if batch_step is not None else "❌ Cancelar"
+    ctok_cue = uuid.uuid4().hex[:8]
+    state.pending_manual_prompts[ctok_cue] = {
+        "imdb_id": clean_imdb,
+        "title": primary_title,
+        "year": meta.get("start_year"),
+        "is_series": is_series,
+        "force_movie_mode": force_movie_mode,
+    }
     action_rows = [
         num_buttons,
         [
             Button.inline("🔎 Buscar otro nombre", data=f"ubox_pick:{token}:manual".encode()),
-            Button.inline(cancel_lbl, data=f"ubox_pick:{token}:cancel".encode()),
+            Button.inline("🌐 Cuevana", data=f"ubox_cue:{ctok_cue}".encode()),
         ],
+        [Button.inline(cancel_lbl, data=f"ubox_pick:{token}:cancel".encode())],
     ]
     if batch_step is not None:
         action_rows.append([Button.inline("🛑 Detener lote y ver resumen", data=b"imdbbatch:stop")])
@@ -1241,6 +1351,24 @@ def register_control_handlers(bot_cli: TelegramClient):
                 )
         except Exception as exc:
             await m.edit(f"❌ Error al re-escanear: `{exc}`")
+
+    @bot_cli.on(events.NewMessage(pattern=r"^/cuevana(?:\s+(.+))?$"))
+    async def c_cuevana(event):
+        if event.out or not utils.is_control_allowed(event.chat_id):
+            return
+        arg = (event.pattern_match.group(1) or "").strip()
+        if not arg:
+            await event.reply("Usa `/cuevana Nombre` o `/cuevana tt1234567 Nombre`.")
+            return
+        clean_imdb = utils.extract_clean_imdb(arg)
+        query = config.IMDB_RE.sub("", arg).strip() if clean_imdb else arg
+        if not query and clean_imdb:
+            meta = await metadata_engine.resolve_imdb_metadata(clean_imdb)
+            query = meta.get("primary_title") or ""
+        if not query:
+            await event.reply("⚠️ Indica el nombre de la película/serie a buscar en Cuevana.")
+            return
+        await _run_cuevana_search_flow(event, query=query, imdb_id=clean_imdb)
 
     @bot_cli.on(events.NewMessage(pattern=r"^/buscar(?:\s+([\s\S]+))?$"))
     async def c_buscar(event):
@@ -1793,6 +1921,134 @@ def register_control_handlers(bot_cli: TelegramClient):
                             extra=tier_choice or "solo canal",
                         )
                         await _finish_batch_step(bot_cli, item["chat_id"], expected_step=b_step)
+                elif item["kind"] == "cuevana_import":
+                    srv = item["server"]
+                    label = f"{item['title']} [{srv['lang']} • {srv['server']}]"
+                    await event.edit(
+                        f"⚙️ **Encolando desde Cuevana para Colab:**\n"
+                        f"• **{item['title']}**\n"
+                        f"• Idioma/Servidor: `{srv['lang']} — {srv['server']}`"
+                        + (f"\n• Plan: `{tier_choice}`" if tier_choice else "")
+                    )
+                    asyncio.create_task(
+                        _enqueue_conversion_job(
+                            chat_id=item["chat_id"],
+                            label=label,
+                            imdb_id=item.get("imdb_id"),
+                            tier=tier_choice,
+                            items=[{
+                                "is_web_import": True,
+                                "source_url": srv["url"],
+                                "referer": item["page_url"],
+                                "lang_label": srv["lang"],
+                                "server_name": srv["server"],
+                                "title": item["title"],
+                                "filename": utils.clean_filename(item["title"], 0),
+                                "is_direct": False,
+                            }],
+                        )
+                    )
+                return
+
+            # --- Búsqueda en Cuevana ---
+            if head == "ubox_cue" and len(parts) == 2:
+                mtok = parts[1]
+                ctx = state.pending_manual_prompts.pop(mtok, None)
+                if not ctx or not ctx.get("title"):
+                    await event.answer("Esta búsqueda ya expiró.", alert=True)
+                    return
+                await event.answer("Buscando en Cuevana...")
+                msg_box = await event.get_message()
+                await _run_cuevana_search_flow(event, query=ctx["title"], imdb_id=ctx.get("imdb_id"), edit_msg=msg_box)
+                return
+
+            if head == "cue_pick" and len(parts) == 3:
+                _, ctok, choice = parts
+                bundle = state.pending_cuevana_search.pop(ctok, None)
+                if not bundle:
+                    await event.answer("Esta búsqueda en Cuevana expiró.", alert=True)
+                    return
+                if choice == "cancel":
+                    await event.edit("❌ Búsqueda en Cuevana cancelada.")
+                    await event.answer("Cancelado")
+                    return
+                chosen = bundle["items"][int(choice)]
+                if chosen["kind"] == "serie":
+                    await event.edit(
+                        f"📺 **{chosen['title']}** es una serie en Cuevana (`{chosen['url']}`).\n"
+                        "*(Por ahora la importación directa desde Cuevana soporta películas; para series usa la búsqueda en canales).*"
+                    )
+                    await event.answer("Serie detectada")
+                    return
+
+                await event.answer("Cargando servidores...")
+                await event.edit(f"⏳ Obteniendo idiomas y servidores de **{chosen['title']}**...")
+                try:
+                    title, servers = await asyncio.to_thread(_cuevana_servers_sync, chosen["url"])
+                except Exception as exc:
+                    await event.edit(f"❌ Error leyendo servidores: `{exc}`")
+                    return
+                if not servers:
+                    await event.edit(f"😕 No encontré servidores reproducibles en **{chosen['title']}**.")
+                    return
+
+                stok = uuid.uuid4().hex[:8]
+                state.pending_cuevana_servers[stok] = {
+                    "chat_id": bundle["chat_id"],
+                    "imdb_id": bundle.get("imdb_id"),
+                    "title": title,
+                    "page_url": chosen["url"],
+                    "servers": servers[:12],
+                }
+                lang_icon = lambda l: "🇲🇽" if "lat" in l.lower() else ("🇪🇸" if "cast" in l.lower() or "esp" in l.lower() else "🇺🇸")
+                btns = [
+                    [Button.inline(f"{lang_icon(s['lang'])} {s['lang']} — {s['server']}", data=f"cue_srv:{stok}:{i}".encode())]
+                    for i, s in enumerate(servers[:12])
+                ]
+                btns.append([Button.inline("❌ Cancelar", data=f"cue_srv:{stok}:cancel".encode())])
+                await event.edit(
+                    f"🎬 **{title}**\n"
+                    + (f"🆔 IMDb: `{bundle['imdb_id']}`\n" if bundle.get("imdb_id") else "")
+                    + "\n👇 **Elige el idioma y servidor a descargar (vía Colab):**",
+                    buttons=btns,
+                )
+                return
+
+            if head == "cue_srv" and len(parts) == 3:
+                _, stok, choice = parts
+                sbundle = state.pending_cuevana_servers.pop(stok, None)
+                if not sbundle:
+                    await event.answer("Esta lista de servidores expiró.", alert=True)
+                    return
+                if choice == "cancel":
+                    await event.edit("❌ Importación cancelada.")
+                    await event.answer("Cancelado")
+                    return
+
+                srv = sbundle["servers"][int(choice)]
+                ctok = uuid.uuid4().hex[:8]
+                state.pending_confirmations[ctok] = {
+                    "kind": "cuevana_import",
+                    "chat_id": sbundle["chat_id"],
+                    "imdb_id": sbundle.get("imdb_id"),
+                    "title": sbundle["title"],
+                    "page_url": sbundle["page_url"],
+                    "server": srv,
+                }
+                has_imdb = bool(utils.extract_clean_imdb(sbundle.get("imdb_id")))
+                btns = (
+                    _control_tier_buttons("conf", ctok)
+                    if has_imdb
+                    else [[Button.inline("✅ Sí, encolar en Colab", data=f"conf:{ctok}:ask".encode()), Button.inline("❌ Cancelar", data=f"conf:{ctok}:no".encode())]]
+                )
+                await event.answer(f"{srv['lang']} — {srv['server']}")
+                await event.edit(
+                    f"🌐 **¿Confirmas descargar desde Cuevana (Colab)?**\n"
+                    f"• Título: **{sbundle['title']}**\n"
+                    f"• Opción: `{srv['lang']} — {srv['server']}`"
+                    + (f"\n• IMDb: `{sbundle['imdb_id']}`" if has_imdb else ""),
+                    buttons=btns,
+                )
                 return
 
             # --- Búsqueda manual ---

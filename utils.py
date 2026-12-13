@@ -424,7 +424,10 @@ async def resolve_chat_for(tg_client: TelegramClient, chat_id: int):
 
     if tg_client is state.user_client:
         try:
-            await tg_client.get_dialogs(limit=200)
+            dialogs = await tg_client.get_dialogs(limit=None)
+            for d in dialogs:
+                if d.id == chat_id:
+                    return d.input_entity
             return await tg_client.get_input_entity(chat_id)
         except Exception:
             pass
