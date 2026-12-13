@@ -7,6 +7,7 @@ import uuid
 from telethon import Button, TelegramClient, events, utils as tg_utils
 
 import config
+import imdb_batch
 import metadata_engine
 import publishing
 import search_engine
@@ -121,7 +122,7 @@ async def _enqueue_conversion_job(
     note = (
         "🟢 **Colab Worker está conectado:** comenzará en segundos."
         if online
-        else "⚪ **Colab Worker está apagado.** Enciende tu Celda 2 en Colab cuando quieras para convertir y publicar esto automáticamente."
+        else "⚪ **Colab Worker está apagado.** Enciende tu celda en Colab cuando quieras para convertir y publicar esto automáticamente."
     )
     status_msg = await state.control_bot.send_message(
         chat_id,
@@ -637,7 +638,7 @@ def _control_help_text(chat_id: int) -> str:
     pending_conv = sum(1 for j in state.conversion_jobs.values() if j["status"] in ("queued", "processing"))
     return (
         "🎬 **Centro de Control U-Box (24/7 en Northflank)**\n\n"
-        "Envíame un enlace/código **IMDb (`tt...`)**, `/buscar nombre` o un video/lote.\n"
+        "Envíame un enlace/código **IMDb (`tt...`)**, varios enlaces IMDb a la vez (análisis **1 por 1** con resumen final de canceladas y faltantes), `/buscar nombre` o un video/lote.\n"
         "• **Motor Anti-Franquicias:** Agrupa series en hasta **5 packs** con puntaje `0–100`, cobertura oficial, **🧩 Modo Híbrido**, **🚫 Filtro en memoria** y **👁️ Lista completa**.\n"
         "• `.mp4`, `.webm` y `.m4v` se publican **al instante 24/7 sin Colab**.\n"
         "• `.mkv`, `.avi` y `.mov` quedan en la **Cola de Conversión** para Colab.\n"
@@ -676,13 +677,16 @@ def _render_series_packs_page(token: str, bundle: dict, page: int = 0) -> tuple[
     page = max(0, min(page, max_page))
     chunk = packs[page * PACKS_PER_PAGE : (page + 1) * PACKS_PER_PAGE]
 
+    is_batch = bundle.get("batch_step") is not None
+    b_prefix = imdb_batch.prefix_label(bundle["chat_id"]) if is_batch else ""
+
     year_txt = _format_year_range(meta)
     imdb_badge = f" (`{bundle['imdb_id']}`)" if bundle.get("imdb_id") else ""
     lang_note = f" | Idioma: `{bundle['lang_pref']}`" if bundle.get("lang_pref", "ask") != "ask" else ""
     src_note = meta.get("source", "imdb").upper()
 
     lines = [
-        f"📺 **Top {total_packs} Packs: {bundle['title']}{year_txt}**{imdb_badge}{lang_note}",
+        f"📺 {b_prefix}**Top {total_packs} Packs: {bundle['title']}{year_txt}**{imdb_badge}{lang_note}",
         f"*(Pág. {page + 1}/{max_page + 1} | Metadatos: {src_note})*\n",
     ]
     flt_line = _filter_summary_line(bundle.get("filter_cfg") or {})
@@ -738,7 +742,10 @@ def _render_series_packs_page(token: str, bundle: dict, page: int = 0) -> tuple[
         Button.inline("🎬 Ver como Top 5", data=f"spack:{token}:top5".encode()),
         Button.inline("🔎 Buscar otro nombre", data=f"spack:{token}:manual".encode()),
     ])
-    btns.append([Button.inline("❌ Cancelar", data=f"spack:{token}:cancel".encode())])
+    cancel_lbl = "⏭️ Saltar (No convence)" if is_batch else "❌ Cancelar"
+    btns.append([Button.inline(cancel_lbl, data=f"spack:{token}:cancel".encode())])
+    if is_batch:
+        btns.append([Button.inline("🛑 Detener lote y ver resumen", data=b"imdbbatch:stop")])
     return "\n".join(lines), btns
 
 
@@ -789,6 +796,7 @@ def _render_pack_seasons_view(token: str, bundle: dict, pack_key: str, pack: dic
     official_seasons = meta.get("official_seasons") or {}
     imdb_badge = f" (`{bundle['imdb_id']}`)" if bundle.get("imdb_id") else ""
     hybrid_hdr = "🧩 **PACK HÍBRIDO (solo packs limpios)**\n" if pack.get("is_hybrid") else ""
+    is_batch = bundle.get("batch_step") is not None
 
     lines = [
         f"{hybrid_hdr}📺 **{bundle['title']}{year_txt}**{imdb_badge}",
@@ -829,9 +837,10 @@ def _render_pack_seasons_view(token: str, bundle: dict, pack_key: str, pack: dic
     season_btns.append([
         Button.inline(f"👁️ Ver lista completa ({total_eps} eps)", data=f"sview:{token}:{pack_key}:list".encode())
     ])
+    cancel_lbl = "⏭️ Saltar" if is_batch else "❌ Cancelar"
     season_btns.append([
         Button.inline("⬅️ Volver a packs", data=f"spack:{token}:page:0".encode()),
-        Button.inline("❌ Cancelar", data=f"spack:{token}:cancel".encode()),
+        Button.inline(cancel_lbl, data=f"spack:{token}:cancel".encode()),
     ])
 
     lines.append("\n👇 **Elige temporada para publicar o inspecciona la lista completa:**")
@@ -867,6 +876,40 @@ def _parse_delete_arg(raw_arg: str) -> tuple[str | None, int | None]:
 
 
 # =========================================================
+# AVANCE DEL LOTE DE ENLACES / CÓDIGOS IMDB (1 POR 1)
+# =========================================================
+async def _finish_batch_step(bot_cli: TelegramClient, chat_id: int, expected_step: int | None = None):
+    has_more, report = imdb_batch.advance(chat_id, expected_step=expected_step)
+    if has_more:
+        asyncio.create_task(_run_next_in_imdb_batch(bot_cli, chat_id))
+    elif report:
+        hdr, lines = report
+        await utils.send_chunked_list(bot_cli, chat_id, hdr, lines)
+
+
+async def _run_next_in_imdb_batch(bot_cli: TelegramClient, chat_id: int):
+    while True:
+        info = imdb_batch.current_info(chat_id)
+        if not info:
+            return
+        _, _, next_imdb, step_idx = info
+        presented = await _run_imdb_search_flow(
+            event=None,
+            imdb_id=next_imdb,
+            chat_id_override=chat_id,
+            batch_step=step_idx,
+        )
+        if presented:
+            return
+        has_more, report = imdb_batch.advance(chat_id, expected_step=step_idx)
+        if not has_more:
+            if report:
+                hdr, lines = report
+                await utils.send_chunked_list(bot_cli, chat_id, hdr, lines)
+            return
+
+
+# =========================================================
 # FLUJO PRINCIPAL DE BÚSQUEDA (IMDB O MANUAL)
 # =========================================================
 async def _run_imdb_search_flow(
@@ -876,15 +919,30 @@ async def _run_imdb_search_flow(
     force_movie_mode: bool = False,
     manual_year: int | None = None,
     manual_is_series: bool | None = None,
-):
+    chat_id_override: int | None = None,
+    batch_step: int | None = None,
+) -> bool:
     utils.trim_control_caches()
-    lang_pref = state.chat_lang_pref.get(event.chat_id, "ask")
+    chat_id = chat_id_override if chat_id_override is not None else event.chat_id
+    lang_pref = state.chat_lang_pref.get(chat_id, "ask")
     clean_imdb = utils.extract_clean_imdb(imdb_id)
-    preview_title = metadata_engine.extract_title_from_tg_preview(getattr(event, "message", None))
+    preview_title = (
+        metadata_engine.extract_title_from_tg_preview(getattr(event, "message", None))
+        if isinstance(event, events.NewMessage.Event)
+        else None
+    )
+    b_prefix = imdb_batch.prefix_label(chat_id) if batch_step is not None else ""
+
+    async def _send_status(txt: str):
+        if isinstance(event, events.NewMessage.Event):
+            return await event.reply(txt)
+        return await state.control_bot.send_message(chat_id, txt)
 
     if manual_title:
         imdb_note = f" (`{clean_imdb}`)" if clean_imdb else ""
-        status = await event.reply(f"🔎 Buscando **{manual_title}**{imdb_note} en {len(state.SEARCH_CHANNELS)} canales...")
+        status = await _send_status(
+            f"🔎 {b_prefix}Buscando **{manual_title}**{imdb_note} en {len(state.SEARCH_CHANNELS)} canales..."
+        )
         meta = await metadata_engine.resolve_manual_metadata(
             manual_title,
             imdb_id=clean_imdb,
@@ -892,9 +950,15 @@ async def _run_imdb_search_flow(
             is_series=bool(manual_is_series),
         )
     elif clean_imdb:
-        status = await event.reply(f"🔎 Consultando metadatos oficiales de `{clean_imdb}`...")
+        status = await _send_status(f"🔎 {b_prefix}Consultando metadatos oficiales de `{clean_imdb}`...")
         meta = await metadata_engine.resolve_rich_metadata(clean_imdb, preview_title=preview_title)
         if not meta.get("titles"):
+            if batch_step is not None:
+                imdb_batch.record_item(
+                    chat_id, "not_found", clean_imdb, clean_imdb, extra="sin metadatos en IMDb"
+                )
+                await status.edit(f"🔍 {b_prefix}No pude obtener el título de `{clean_imdb}` — anotada en faltantes.")
+                return False
             mtok = uuid.uuid4().hex[:8]
             state.pending_manual_prompts[mtok] = {
                 "imdb_id": clean_imdb,
@@ -906,9 +970,9 @@ async def _run_imdb_search_flow(
                 f"❌ No pude obtener el título para `{clean_imdb}`.",
                 buttons=[[Button.inline("🔎 Buscar manualmente por nombre", data=f"ubox_manual:{mtok}".encode())]],
             )
-            return
+            return True
     else:
-        return
+        return False
 
     primary_title = meta["primary_title"]
     titles_display = " / ".join(meta["titles"][:2])
@@ -920,14 +984,19 @@ async def _run_imdb_search_flow(
         off_cnt = len(meta.get("official_seasons") or {})
         off_note = f" ({off_cnt} temps oficiales)" if off_cnt else ""
         await status.edit(
-            f"📺 Serie detectada: **{titles_display}{year_txt}**{off_note}{lang_note}\n"
+            f"📺 {b_prefix}Serie detectada: **{titles_display}{year_txt}**{off_note}{lang_note}\n"
             f"🔎 Escaneando y agrupando packs en {len(state.SEARCH_CHANNELS)} canales..."
         )
         try:
             packs, raw_candidates = await search_engine.search_series_packs(meta, lang_pref=lang_pref)
         except Exception as e:
             await status.edit(f"❌ Error al buscar serie: `{e}`")
-            return
+            if batch_step is not None:
+                imdb_batch.record_item(
+                    chat_id, "not_found", clean_imdb, primary_title, meta.get("start_year"), extra="error al buscar"
+                )
+                return False
+            return True
 
         if packs:
             token = uuid.uuid4().hex[:8]
@@ -935,54 +1004,80 @@ async def _run_imdb_search_flow(
                 "imdb_id": clean_imdb,
                 "title": primary_title,
                 "year": meta.get("start_year"),
-                "chat_id": event.chat_id,
+                "chat_id": chat_id,
                 "lang_pref": lang_pref,
                 "meta": meta,
                 "packs": packs,
                 "raw_candidates": raw_candidates,
                 "filter_cfg": {"exclude_tokens": [], "only_year": None, "clean_only": False},
                 "hybrid_pack": None,
+                "batch_step": batch_step,
             }
             state.pending_series_search[token] = bundle
             txt, btns = _render_series_packs_page(token, bundle, page=0)
             await status.edit(txt, buttons=btns)
-            return
+            return True
 
     if clean_imdb:
-        await status.edit(f"🔎 Buscando **{titles_display}{year_txt}**{lang_note} en {len(state.SEARCH_CHANNELS)} canales...")
+        await status.edit(
+            f"🔎 {b_prefix}Buscando **{titles_display}{year_txt}**{lang_note} en {len(state.SEARCH_CHANNELS)} canales..."
+        )
 
     try:
         top5 = await search_engine.search_top5_movies(meta, lang_pref=lang_pref)
     except Exception as e:
         await status.edit(f"❌ Error al buscar: `{e}`")
-        return
+        if batch_step is not None:
+            imdb_batch.record_item(
+                chat_id, "not_found", clean_imdb, primary_title, meta.get("start_year"), extra="error al buscar"
+            )
+            return False
+        return True
 
     if not top5:
+        if batch_step is not None and not manual_title:
+            imdb_batch.record_item(
+                chat_id, "not_found", clean_imdb, primary_title, meta.get("start_year"), extra="no encontrada en canales"
+            )
+            await status.edit(
+                f"🔍 {b_prefix}Sin resultados en canales: **{primary_title}{year_txt}** (`{clean_imdb}`) — anotada."
+            )
+            return False
+
         mtok = uuid.uuid4().hex[:8]
         state.pending_manual_prompts[mtok] = {
             "imdb_id": clean_imdb,
+            "title": primary_title,
             "year": meta.get("start_year"),
             "is_series": is_series,
             "force_movie_mode": force_movie_mode,
+            "batch_step": batch_step,
         }
+        btns = [[Button.inline("🔎 Buscar otro nombre", data=f"ubox_manual:{mtok}".encode())]]
+        if batch_step is not None:
+            btns.append([
+                Button.inline("⏭️ Anotar faltante y seguir", data=f"imdbbatch:skipnf:{mtok}".encode()),
+                Button.inline("🛑 Detener lote", data=b"imdbbatch:stop"),
+            ])
         await status.edit(
-            f"😕 No encontré videos para **{titles_display}{year_txt}** en los {len(state.SEARCH_CHANNELS)} canales activos.\n"
+            f"😕 {b_prefix}No encontré videos para **{titles_display}{year_txt}** en los {len(state.SEARCH_CHANNELS)} canales activos.\n"
             "*(Si te acabas de unir a un canal nuevo, usa `/escanear` o prueba con otro nombre)*",
-            buttons=[[Button.inline("🔎 Buscar otro nombre", data=f"ubox_manual:{mtok}".encode())]],
+            buttons=btns,
         )
-        return
+        return True
 
     token = uuid.uuid4().hex[:8]
     state.pending_search_results[token] = {
         "imdb_id": clean_imdb,
         "title": primary_title,
         "year": meta.get("start_year"),
-        "chat_id": event.chat_id,
+        "chat_id": chat_id,
         "items": top5,
+        "batch_step": batch_step,
     }
 
     imdb_badge = f" (`{clean_imdb}`)" if clean_imdb else ""
-    lines = [f"🎬 **Top {len(top5)} para {primary_title}{year_txt}**{imdb_badge}{lang_note}\n"]
+    lines = [f"🎬 {b_prefix}**Top {len(top5)} para {primary_title}{year_txt}**{imdb_badge}{lang_note}\n"]
     num_buttons = []
     for idx, it in enumerate(top5, start=1):
         compat_tag = "⚡Directo 24/7" if it["is_direct"] else "⚙️Colab (MKV/AVI)"
@@ -995,17 +1090,20 @@ async def _run_imdb_search_flow(
         )
         num_buttons.append(Button.inline(str(idx), data=f"ubox_pick:{token}:{idx - 1}".encode()))
 
-    lines.append("\n👇 **Elige el número para publicar:**")
-    await status.edit(
-        "\n".join(lines),
-        buttons=[
-            num_buttons,
-            [
-                Button.inline("🔎 Buscar otro nombre", data=f"ubox_pick:{token}:manual".encode()),
-                Button.inline("❌ Cancelar", data=f"ubox_pick:{token}:cancel".encode()),
-            ],
+    cancel_lbl = "⏭️ Saltar (No convence)" if batch_step is not None else "❌ Cancelar"
+    action_rows = [
+        num_buttons,
+        [
+            Button.inline("🔎 Buscar otro nombre", data=f"ubox_pick:{token}:manual".encode()),
+            Button.inline(cancel_lbl, data=f"ubox_pick:{token}:cancel".encode()),
         ],
-    )
+    ]
+    if batch_step is not None:
+        action_rows.append([Button.inline("🛑 Detener lote y ver resumen", data=b"imdbbatch:stop")])
+
+    lines.append("\n👇 **Elige el número para publicar:**")
+    await status.edit("\n".join(lines), buttons=action_rows)
+    return True
 
 
 # =========================================================
@@ -1144,7 +1242,7 @@ def register_control_handlers(bot_cli: TelegramClient):
         except Exception as exc:
             await m.edit(f"❌ Error al re-escanear: `{exc}`")
 
-    @bot_cli.on(events.NewMessage(pattern=r"^/buscar(?:\s+(.+))?$"))
+    @bot_cli.on(events.NewMessage(pattern=r"^/buscar(?:\s+([\s\S]+))?$"))
     async def c_buscar(event):
         if event.out or not utils.is_control_allowed(event.chat_id):
             return
@@ -1152,9 +1250,27 @@ def register_control_handlers(bot_cli: TelegramClient):
         if not arg:
             await event.reply("Usa `/buscar https://www.imdb.com/title/tt...` o `/buscar Nombre`.")
             return
-        clean_imdb = utils.extract_clean_imdb(arg)
-        if clean_imdb:
-            await _run_imdb_search_flow(event, imdb_id=clean_imdb)
+        all_imdbs = utils.extract_all_imdbs(arg)
+        if len(all_imdbs) > 1:
+            if imdb_batch.is_active(event.chat_id):
+                pos, tot, _, _ = imdb_batch.current_info(event.chat_id)
+                await event.reply(
+                    f"⚠️ Ya tienes un lote IMDb activo (`{pos}/{tot}`). "
+                    "Termínalo, pulsa **🛑 Detener lote** o usa `/limpiar`."
+                )
+                return
+            if not state.user_client or not state.user_client.is_connected():
+                await event.reply("❌ Falta conectar `USER_SESSION_STRING` para escanear canales.")
+                return
+            imdb_batch.start_batch(event.chat_id, all_imdbs)
+            await event.reply(
+                f"🎬 **Lote IMDb iniciado ({len(all_imdbs)} títulos).**\n"
+                "Los analizaré uno por uno; los que no existan en canales se anotan solos y paso al siguiente."
+            )
+            await _run_next_in_imdb_batch(bot_cli, event.chat_id)
+            return
+        if all_imdbs:
+            await _run_imdb_search_flow(event, imdb_id=all_imdbs[0])
         else:
             await _run_imdb_search_flow(event, imdb_id=None, manual_title=arg)
 
@@ -1203,6 +1319,8 @@ def register_control_handlers(bot_cli: TelegramClient):
         meta_lbl = "✅ TMDB + TVMaze" if config.TMDB_API_KEY else "✅ TVMaze + IMDb (sin TMDB_API_KEY)"
         pending_conv = sum(1 for j in state.conversion_jobs.values() if j["status"] in ("queued", "processing"))
         active_stream = sum(1 for c, _ in state.stream_pool if c.is_connected())
+        b_info = imdb_batch.current_info(event.chat_id)
+        batch_line = f"\n• Lote IMDb activo: `{b_info[0]}/{b_info[1]}` (`{b_info[2]}`)" if b_info else ""
         await event.reply(
             "📡 **Estado del Centro de Control 24/7**\n"
             f"• Destino: `{config.DEST_CHAT_ID}`\n"
@@ -1211,6 +1329,7 @@ def register_control_handlers(bot_cli: TelegramClient):
             f"• Canales activos: `{len(state.SEARCH_CHANNELS)}` | Ignorados: `{len(state.IGNORED_CHANNELS)}`\n"
             f"• Colab Worker (MKV/AVI): **{colab_lbl}** | Pendientes: `{pending_conv}`\n"
             f"• Stream Pool: `{active_stream}/{len(state.stream_pool)}` bots | Idioma: `{pref}`"
+            f"{batch_line}"
         )
 
     @bot_cli.on(events.NewMessage(pattern=r"^/idioma(?:\s+(\w+))?$"))
@@ -1238,8 +1357,10 @@ def register_control_handlers(bot_cli: TelegramClient):
         state.control_pending_burst_items.pop(event.chat_id, None)
         state.control_pending_single_upload.pop(event.chat_id, None)
         state.control_pending_series_plan.pop(event.chat_id, None)
+        state.control_pending_manual_search.pop(event.chat_id, None)
         state.control_chat_state.pop(event.chat_id, None)
         _pending_filter_input.pop(event.chat_id, None)
+        imdb_batch.clear(event.chat_id)
         state.pending_search_results.clear()
         state.pending_series_search.clear()
         state.pending_confirmations.clear()
@@ -1252,7 +1373,7 @@ def register_control_handlers(bot_cli: TelegramClient):
                     if j["status"] == "queued":
                         j["status"] = "cancelled"
                     canceled += 1
-        await event.reply(f"🧹 Estados limpiados y `{canceled}` trabajos de conversión cancelados.")
+        await event.reply(f"🧹 Estados limpiados, lote IMDb reiniciado y `{canceled}` trabajos de conversión cancelados.")
 
     @bot_cli.on(events.CallbackQuery)
     async def c_callbacks(event):
@@ -1264,6 +1385,36 @@ def register_control_handlers(bot_cli: TelegramClient):
         head = parts[0]
 
         try:
+            # --- Control de Lote IMDb (detener / saltar faltante tras búsqueda manual) ---
+            if head == "imdbbatch" and len(parts) >= 2:
+                sub = parts[1]
+                if sub == "stop":
+                    state.control_chat_state.pop(event.chat_id, None)
+                    state.control_pending_manual_search.pop(event.chat_id, None)
+                    report = imdb_batch.stop(event.chat_id)
+                    await event.edit("🛑 **Lote IMDb detenido.**")
+                    await event.answer("Lote detenido")
+                    if report:
+                        await utils.send_chunked_list(bot_cli, event.chat_id, report[0], report[1])
+                    return
+                if sub == "skipnf" and len(parts) == 3:
+                    mtok = parts[2]
+                    ctx = state.pending_manual_prompts.pop(mtok, None)
+                    b_step = ctx.get("batch_step") if ctx else None
+                    if ctx and b_step is not None:
+                        imdb_batch.record_item(
+                            event.chat_id,
+                            "not_found",
+                            ctx.get("imdb_id"),
+                            ctx.get("title") or ctx.get("imdb_id"),
+                            ctx.get("year"),
+                            extra="no encontrada en canales",
+                        )
+                    await event.edit("🔍 Anotada en no encontradas. Avanzando al siguiente título...")
+                    await event.answer("Siguiente")
+                    await _finish_batch_step(bot_cli, event.chat_id, expected_step=b_step)
+                    return
+
             # --- Cancelar trabajo Colab ---
             if head == "wjob" and len(parts) == 3 and parts[1] == "cancel":
                 jid = parts[2]
@@ -1339,6 +1490,15 @@ def register_control_handlers(bot_cli: TelegramClient):
 
                 if action == "cancel":
                     state.pending_series_search.pop(token, None)
+                    b_step = bundle.get("batch_step")
+                    if b_step is not None:
+                        imdb_batch.record_item(
+                            event.chat_id, "cancelled", bundle.get("imdb_id"), bundle.get("title"), bundle.get("year")
+                        )
+                        await event.edit(f"⏭️ Saltada: **{bundle['title']}** (anotada en canceladas).")
+                        await event.answer("Saltada")
+                        await _finish_batch_step(bot_cli, event.chat_id, expected_step=b_step)
+                        return
                     await event.edit(f"❌ Búsqueda cancelada para **{bundle['title']}**.")
                     await event.answer("Cancelada")
                     return
@@ -1382,16 +1542,24 @@ def register_control_handlers(bot_cli: TelegramClient):
                 if action == "top5":
                     state.pending_series_search.pop(token, None)
                     await event.answer("Cambiando a Top 5...")
-                    await _run_imdb_search_flow(event, imdb_id=bundle.get("imdb_id"), force_movie_mode=True)
+                    await _run_imdb_search_flow(
+                        event,
+                        imdb_id=bundle.get("imdb_id"),
+                        force_movie_mode=True,
+                        chat_id_override=event.chat_id,
+                        batch_step=bundle.get("batch_step"),
+                    )
                     return
 
                 if action == "manual":
                     state.pending_series_search.pop(token, None)
                     state.control_pending_manual_search[event.chat_id] = {
                         "imdb_id": bundle.get("imdb_id"),
+                        "title": bundle.get("title"),
                         "year": bundle.get("year"),
                         "is_series": True,
                         "force_movie_mode": False,
+                        "batch_step": bundle.get("batch_step"),
                     }
                     state.control_chat_state[event.chat_id] = "awaiting_manual_query"
                     imdb_txt = f"\nMantendré el IMDb `{bundle['imdb_id']}` para publicarlo." if bundle.get("imdb_id") else ""
@@ -1545,10 +1713,29 @@ def register_control_handlers(bot_cli: TelegramClient):
                 if not item:
                     await event.answer("Esta confirmación ya expiró.", alert=True)
                     return
+
+                b_bundle = item.get("bundle") or {}
+                b_step = b_bundle.get("batch_step")
+
                 if ans == "no":
+                    if b_step is not None:
+                        imdb_batch.record_item(
+                            item["chat_id"],
+                            "cancelled",
+                            b_bundle.get("imdb_id"),
+                            b_bundle.get("title"),
+                            b_bundle.get("year"),
+                        )
+                        await event.edit(
+                            f"⏭️ Cancelada: **{b_bundle.get('title', 'Sin título')}** (anotada en canceladas)."
+                        )
+                        await event.answer("Saltada")
+                        await _finish_batch_step(bot_cli, item["chat_id"], expected_step=b_step)
+                        return
                     await event.edit("❌ Operación cancelada.")
                     await event.answer("Cancelado")
                     return
+
                 if ans == "setimdb" and item["kind"] == "single_upload":
                     state.control_pending_single_upload[item["chat_id"]] = item["entry"]
                     state.control_chat_state[item["chat_id"]] = "awaiting_single_imdb"
@@ -1575,6 +1762,16 @@ def register_control_handlers(bot_cli: TelegramClient):
                         + (f" | Plan: `{tier_choice}`" if tier_choice else "")
                     )
                     asyncio.create_task(_process_picked_movie_247(item["chat_id"], ch, item["bundle"], tier=tier_choice))
+                    if b_step is not None:
+                        imdb_batch.record_item(
+                            item["chat_id"],
+                            "selected",
+                            b_bundle.get("imdb_id"),
+                            b_bundle.get("title"),
+                            b_bundle.get("year"),
+                            extra=tier_choice or "solo canal",
+                        )
+                        await _finish_batch_step(bot_cli, item["chat_id"], expected_step=b_step)
                 elif item["kind"] == "picked_series":
                     await event.edit(
                         f"✅ **Iniciando {item['label']}**"
@@ -1586,6 +1783,16 @@ def register_control_handlers(bot_cli: TelegramClient):
                             item["chat_id"], item["bundle"], item["pack"], item["seasons"], tier=tier_choice
                         )
                     )
+                    if b_step is not None:
+                        imdb_batch.record_item(
+                            item["chat_id"],
+                            "selected",
+                            b_bundle.get("imdb_id"),
+                            item["label"],
+                            b_bundle.get("year"),
+                            extra=tier_choice or "solo canal",
+                        )
+                        await _finish_batch_step(bot_cli, item["chat_id"], expected_step=b_step)
                 return
 
             # --- Búsqueda manual ---
@@ -1614,15 +1821,26 @@ def register_control_handlers(bot_cli: TelegramClient):
                     await event.answer("Esta lista ya expiró.", alert=True)
                     return
                 if choice == "cancel":
+                    b_step = bundle.get("batch_step")
+                    if b_step is not None:
+                        imdb_batch.record_item(
+                            event.chat_id, "cancelled", bundle.get("imdb_id"), bundle.get("title"), bundle.get("year")
+                        )
+                        await event.edit(f"⏭️ Saltada: **{bundle['title']}** (anotada en canceladas).")
+                        await event.answer("Saltada")
+                        await _finish_batch_step(bot_cli, event.chat_id, expected_step=b_step)
+                        return
                     await event.edit(f"❌ Búsqueda cancelada para **{bundle['title']}**.")
                     await event.answer("Cancelada")
                     return
                 if choice == "manual":
                     state.control_pending_manual_search[event.chat_id] = {
                         "imdb_id": bundle.get("imdb_id"),
+                        "title": bundle.get("title"),
                         "year": bundle.get("year"),
                         "is_series": False,
                         "force_movie_mode": False,
+                        "batch_step": bundle.get("batch_step"),
                     }
                     state.control_chat_state[event.chat_id] = "awaiting_manual_query"
                     imdb_txt = f"\nMantendré el IMDb `{bundle['imdb_id']}` para publicarlo." if bundle.get("imdb_id") else ""
@@ -1946,6 +2164,7 @@ def register_control_handlers(bot_cli: TelegramClient):
                     force_movie_mode=bool(ctx.get("force_movie_mode")),
                     manual_year=ctx.get("year"),
                     manual_is_series=ctx.get("is_series"),
+                    batch_step=ctx.get("batch_step"),
                 )
                 return
 
@@ -2059,6 +2278,26 @@ def register_control_handlers(bot_cli: TelegramClient):
                     + "\n\n👇 **Elige el plan:**",
                     buttons=btns,
                 )
+                return
+
+            all_imdbs = utils.extract_all_imdbs(text)
+            if len(all_imdbs) > 1:
+                if imdb_batch.is_active(event.chat_id):
+                    pos, tot, _, _ = imdb_batch.current_info(event.chat_id)
+                    await event.reply(
+                        f"⚠️ Ya tienes un lote IMDb activo (`{pos}/{tot}`). "
+                        "Termínalo, pulsa **🛑 Detener lote** o usa `/limpiar` antes de iniciar otro."
+                    )
+                    return
+                if not state.user_client or not state.user_client.is_connected():
+                    await event.reply("❌ Falta conectar `USER_SESSION_STRING` para escanear canales.")
+                    return
+                imdb_batch.start_batch(event.chat_id, all_imdbs)
+                await event.reply(
+                    f"🎬 **Lote IMDb iniciado ({len(all_imdbs)} títulos).**\n"
+                    "Los analizaré uno por uno; los que no existan en canales se anotan solos y paso al siguiente."
+                )
+                await _run_next_in_imdb_batch(bot_cli, event.chat_id)
                 return
 
             if clean_imdb:
