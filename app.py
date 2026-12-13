@@ -138,6 +138,7 @@ chat_modes: dict[int, str] = {}
 pending_jobs: dict[tuple[int, int], dict] = {}
 pending_series_batches: dict[int, dict] = {}
 backed_up_season_posters: set[tuple[str, int]] = set()
+backed_up_msg_ids: dict[str, list[int]] = {}
 autopub_claimed_ids: dict[tuple[int, int], float] = {}
 
 # =========================================================
@@ -405,8 +406,10 @@ def _extract_metadata(text: str, filename: str = "", is_video_caption: bool = Fa
     return data
 
 
-def _post_ingest_sync(payload: dict) -> tuple[int, dict]:
-    url = f"{UBOX_API_URL}/api/telegram-ingest/"
+def _post_ubox_api_sync(path: str, payload: dict) -> tuple[int, dict]:
+    if not UBOX_API_URL:
+        return 500, {"ok": False, "error": "Falta configurar UBOX_API_URL."}
+    url = f"{UBOX_API_URL}{path}"
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         url,
@@ -429,6 +432,14 @@ def _post_ingest_sync(payload: dict) -> tuple[int, dict]:
         return exc.code, body
     except Exception as exc:
         return 500, {"ok": False, "error": str(exc)}
+
+
+def _post_ingest_sync(payload: dict) -> tuple[int, dict]:
+    return _post_ubox_api_sync("/api/telegram-ingest/", payload)
+
+
+def _post_delete_sync(payload: dict) -> tuple[int, dict]:
+    return _post_ubox_api_sync("/api/telegram-delete/", payload)
 
 
 async def _resolve_chat_for(tg_client: TelegramClient, chat_id: int):
@@ -524,23 +535,75 @@ async def _send_to_backup(
 
             if poster_url.startswith("http"):
                 try:
-                    await _safe_tg_call(lambda: tg_client.send_file(backup_entity, poster_url, caption=caption))
+                    sent_p = await _safe_tg_call(lambda: tg_client.send_file(backup_entity, poster_url, caption=caption))
                 except Exception:
-                    await _safe_tg_call(lambda: tg_client.send_message(backup_entity, caption))
+                    sent_p = await _safe_tg_call(lambda: tg_client.send_message(backup_entity, caption))
             else:
-                await _safe_tg_call(lambda: tg_client.send_message(backup_entity, caption))
+                sent_p = await _safe_tg_call(lambda: tg_client.send_message(backup_entity, caption))
+            if imdb_id and getattr(sent_p, "id", None):
+                backed_up_msg_ids.setdefault(imdb_id, []).append(sent_p.id)
 
             if season_key is not None:
                 backed_up_season_posters.add(season_key)
 
         ep_part = f" — `T{season:02d}E{episode:02d}`" if (season is not None and episode is not None) else ""
         video_caption = f"▶️ **{title}**{ep_part} | `{imdb_id}`"
-        await _safe_tg_call(lambda: tg_client.send_file(backup_entity, src_msg.media, caption=video_caption))
+        sent_v = await _safe_tg_call(lambda: tg_client.send_file(backup_entity, src_msg.media, caption=video_caption))
+        if imdb_id and getattr(sent_v, "id", None):
+            backed_up_msg_ids.setdefault(imdb_id, []).append(sent_v.id)
         print(f"[BACKUP OK] {title}{ep_part} copiado a {BACKUP_CHAT_ID}", flush=True)
         return True, "Respaldado en canal secundario"
     except Exception as exc:
         print(f"[BACKUP ERROR] {exc}", flush=True)
         return False, str(exc)
+
+
+async def _delete_from_backup(imdb_id: str) -> tuple[int, str | None]:
+    clean = (imdb_id or "").strip().lower()
+    if not BACKUP_CHAT_ID or not clean:
+        return 0, None
+
+    for key in [k for k in backed_up_season_posters if k[0] == clean]:
+        backed_up_season_posters.discard(key)
+
+    msg_ids: set[int] = set(backed_up_msg_ids.pop(clean, []))
+    backup_cid = int(BACKUP_CHAT_ID)
+
+    if user_client and user_client.is_connected():
+        try:
+            u_ent = await _resolve_chat_for(user_client, backup_cid)
+            async for m in user_client.iter_messages(u_ent, search=clean, limit=200):
+                if clean in (m.raw_text or "").lower():
+                    msg_ids.add(m.id)
+        except Exception as exc:
+            if not msg_ids:
+                return 0, str(exc)
+
+    if not msg_ids:
+        return 0, None
+
+    deleter = backup_client if backup_client else client
+    ids_list = sorted(msg_ids)
+    deleted = 0
+    try:
+        b_ent = await _resolve_chat_for(deleter, backup_cid)
+        for i in range(0, len(ids_list), 100):
+            chunk = ids_list[i : i + 100]
+            await _safe_tg_call(lambda c=chunk: deleter.delete_messages(b_ent, c))
+            deleted += len(chunk)
+        return deleted, None
+    except Exception as exc:
+        if user_client and user_client.is_connected():
+            try:
+                u_ent = await _resolve_chat_for(user_client, backup_cid)
+                for i in range(0, len(ids_list), 100):
+                    chunk = ids_list[i : i + 100]
+                    await _safe_tg_call(lambda c=chunk: user_client.delete_messages(u_ent, c))
+                    deleted += len(chunk)
+                return deleted, None
+            except Exception as exc2:
+                return deleted, str(exc2)
+        return deleted, str(exc)
 
 
 async def _publish_payload_unlocked(chat_id: int, msg_id: int, meta: dict, tier: str) -> tuple[bool, str]:
@@ -2051,6 +2114,9 @@ def _control_menu_buttons(chat_id: int):
             Button.inline("📊 Estado", data=b"act:status"),
             Button.inline("🧹 Limpiar cola", data=b"act:clean"),
         ],
+        [
+            Button.inline("🗑️ Eliminar de Uneflix", data=b"act:delete"),
+        ],
     ]
 
 
@@ -2088,7 +2154,7 @@ def _control_help_text(chat_id: int) -> str:
         "• `.mkv`, `.avi` y `.mov` quedan en la **Cola de Conversión** para cuando enciendas Colab.\n\n"
         f"• Colab Worker: **{colab_lbl}** | Pendientes: `{pending_conv}`\n"
         f"• Idioma: `{pref}` | Canales activos: `{len(SEARCH_CHANNELS)}`\n\n"
-        "**Comandos:** `/help` | `/buscar` | `/canales` | `/escanear` | `/pendientes` | `/idioma` | `/status` | `/testcanal` | `/limpiar`"
+        "**Comandos:** `/help` | `/buscar` | `/eliminar` | `/canales` | `/escanear` | `/pendientes` | `/idioma` | `/status` | `/testcanal` | `/limpiar`"
     )
 
 
@@ -2361,6 +2427,24 @@ def _register_control_handlers(bot_cli: TelegramClient):
             return
         txt, btns = _render_channels_manager(page=0, view="active")
         await event.reply(txt, buttons=btns)
+
+    @bot_cli.on(events.NewMessage(pattern=r"^/eliminar(?:\s+(.+))?$"))
+    async def c_eliminar(event):
+        if event.out or not _is_control_allowed(event.chat_id):
+            return
+        arg = (event.pattern_match.group(1) or "").strip()
+        clean_imdb = _extract_clean_imdb(arg)
+        if not clean_imdb:
+            control_chat_state[event.chat_id] = "awaiting_delete_imdb"
+            await event.reply("🗑️ **Eliminar de Uneflix**\nEnvíame el enlace o código IMDb (`tt...`) de la película o serie a eliminar.")
+            return
+        await event.reply(
+            f"⚠️ **¿Eliminar `{clean_imdb}` de Uneflix?**\n*(Si es una serie, borrará también sus temporadas y episodios)*",
+            buttons=[[
+                Button.inline("🗑️ Sí, eliminar", data=f"ubox_del:{clean_imdb}:yes".encode()),
+                Button.inline("❌ Cancelar", data=f"ubox_del:{clean_imdb}:no".encode()),
+            ]],
+        )
 
     @bot_cli.on(events.NewMessage(pattern=r"^/escanear$"))
     async def c_rescan(event):
@@ -2802,6 +2886,38 @@ def _register_control_handlers(bot_cli: TelegramClient):
                             if j["status"] == "queued":
                                 j["status"] = "cancelled"
                 await event.answer("🧹 Cola de conversión limpiada", alert=True)
+            elif sub == "delete":
+                control_chat_state[event.chat_id] = "awaiting_delete_imdb"
+                await bot_cli.send_message(
+                    event.chat_id,
+                    "🗑️ **Eliminar de Uneflix**\nEnvíame el enlace o código IMDb (`tt...`) de la película o serie que quieres eliminar.",
+                )
+                await event.answer()
+            return
+
+        if head == "ubox_del" and len(parts) == 3:
+            _, imdb_id, ans = parts
+            if ans != "yes":
+                await event.edit("❌ Eliminación cancelada.")
+                await event.answer("Cancelado")
+                return
+            await event.answer("Eliminando...")
+            await event.edit(f"⏳ Eliminando `{imdb_id}` de Uneflix...")
+            status_code, result = await asyncio.to_thread(_post_delete_sync, {"imdb_id": imdb_id})
+            if result.get("ok"):
+                kind_lbl = "Serie" if result.get("type") == "series" else "Película"
+                bk_line = ""
+                if BACKUP_CHAT_ID:
+                    del_cnt, bk_err = await _delete_from_backup(imdb_id)
+                    if bk_err:
+                        bk_line = f"\n💾 Respaldo: ⚠️ {del_cnt} borrado(s), error: `{bk_err}`"
+                    else:
+                        bk_line = f"\n💾 Respaldo: `{del_cnt}` mensaje(s) borrado(s) (vault intacto)"
+                await event.edit(
+                    f"🗑️ **{kind_lbl} eliminada de Uneflix:** `{result.get('title')}` (`{imdb_id}`){bk_line}"
+                )
+            else:
+                await event.edit(f"❌ **Error ({status_code}):** {result.get('error', 'No se pudo eliminar')}")
             return
 
         if head == "bmode" and len(parts) == 3:
@@ -2906,6 +3022,20 @@ def _register_control_handlers(bot_cli: TelegramClient):
 
         if (not msg or not msg.file) and not text.startswith("/") and text:
             clean_imdb = _extract_clean_imdb(text)
+
+            if state == "awaiting_delete_imdb":
+                if not clean_imdb:
+                    await event.reply("⚠️ Envíame un enlace o código IMDb válido (ej. `tt5727208`).")
+                    return
+                control_chat_state.pop(event.chat_id, None)
+                await event.reply(
+                    f"⚠️ **¿Eliminar `{clean_imdb}` de Uneflix?**\n*(Si es una serie, borrará también sus temporadas y episodios)*",
+                    buttons=[[
+                        Button.inline("🗑️ Sí, eliminar", data=f"ubox_del:{clean_imdb}:yes".encode()),
+                        Button.inline("❌ Cancelar", data=f"ubox_del:{clean_imdb}:no".encode()),
+                    ]],
+                )
+                return
 
             if state == "awaiting_manual_query":
                 ctx = control_pending_manual_search.pop(event.chat_id, None) or {}
