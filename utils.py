@@ -83,6 +83,17 @@ def extract_clean_imdb(text: str | None) -> str | None:
     return m.group(1).lower() if m else None
 
 
+def extract_all_imdbs(text: str | None) -> list[str]:
+    found: list[str] = []
+    seen: set[str] = set()
+    for match in config.IMDB_RE.findall(text or ""):
+        code = match.lower()
+        if code not in seen:
+            seen.add(code)
+            found.append(code)
+    return found
+
+
 def clean_filename(name: str, msg_id: int) -> str:
     base = os.path.splitext(name or f"video_{msg_id}")[0]
     base = re.sub(r"[^\w\s.-]", "", base).strip() or f"video_{msg_id}"
