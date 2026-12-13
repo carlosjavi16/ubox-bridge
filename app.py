@@ -469,6 +469,13 @@ async def _resolve_chat_for(tg_client: TelegramClient, chat_id: int):
         except Exception:
             pass
 
+    if tg_client is user_client:
+        try:
+            await tg_client.get_dialogs(limit=200)
+            return await tg_client.get_input_entity(chat_id)
+        except Exception:
+            pass
+
     raise HTTPException(
         status_code=404,
         detail="Canal aún no en caché. Envía un mensaje corto en tu canal de Telegram y recarga.",
@@ -582,7 +589,8 @@ async def _delete_from_backup(imdb_id: str) -> tuple[int, str | None]:
                         msg_ids.add(m.id)
         except Exception as exc:
             if not msg_ids:
-                return 0, str(exc)
+                detail = getattr(exc, "detail", None) or str(exc)
+                return 0, f"{detail} (verifica que la cuenta de USER_SESSION_STRING sea miembro del canal {backup_cid})"
     elif not msg_ids:
         return 0, "user_client desconectado (no puedo buscar en el canal de respaldo)"
 
