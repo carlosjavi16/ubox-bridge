@@ -74,6 +74,7 @@ control_burst_timers: dict[int, asyncio.Task] = {}
 control_pending_burst_items: dict[int, list[dict]] = {}
 control_pending_single_upload: dict[int, dict] = {}
 control_pending_series_plan: dict[int, dict] = {}
+control_imdb_batches: dict[int, dict] = {}
 pending_search_results: dict[str, dict] = {}
 pending_series_search: dict[str, dict] = {}
 pending_manual_prompts: dict[str, dict] = {}
