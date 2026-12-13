@@ -6,10 +6,166 @@ import config
 import state
 import utils
 
+# Caché en memoria por episodio (imdb_id, season, episode) -> [msg_ids] para respaldos/reemplazos rápidos
+_backed_up_ep_msg_ids: dict[tuple[str, int, int], list[int]] = {}
+
 
 # =========================================================
 # RESPALDO EN CANAL SECUNDARIO (BACKUP_CHAT_ID)
 # =========================================================
+def _matches_backup_target(
+    raw_text: str,
+    clean_imdb: str,
+    season: int | None = None,
+    episode: int | None = None,
+) -> bool:
+    low = (raw_text or "").lower()
+    if clean_imdb not in low:
+        return False
+
+    if season is None and episode is None:
+        return True
+
+    if season is not None and episode is not None:
+        s_tag = f"{season:02d}"
+        e_tag = f"{episode:02d}"
+        return bool(
+            re.search(rf"\b[ts]{s_tag}e{e_tag}\b", low)
+            or f"t{s_tag}e{e_tag}" in low
+            or f"s{s_tag}e{e_tag}" in low
+        )
+
+    if season is not None:
+        s_tag = f"{season:02d}"
+        return bool(
+            re.search(rf"\btemporada\s+{season}\b", low)
+            or f"t{s_tag}e" in low
+            or f"s{s_tag}e" in low
+        )
+
+    return False
+
+
+async def delete_from_backup(
+    imdb_id: str,
+    season: int | None = None,
+    episode: int | None = None,
+    exclude_ids: set[int] | None = None,
+) -> tuple[int, str | None]:
+    clean = (imdb_id or "").strip().lower()
+    if not config.BACKUP_CHAT_ID or not clean:
+        return 0, None
+
+    excluded = set(exclude_ids or ())
+    is_replace = bool(excluded)
+    msg_ids: set[int] = set()
+
+    if season is None and episode is None:
+        if not is_replace:
+            for key in [k for k in state.backed_up_season_posters if k[0] == clean]:
+                state.backed_up_season_posters.discard(key)
+            for ep_key in [k for k in _backed_up_ep_msg_ids if k[0] == clean]:
+                _backed_up_ep_msg_ids.pop(ep_key, None)
+            msg_ids.update(state.backed_up_msg_ids.pop(clean, []))
+        else:
+            for mid in state.backed_up_msg_ids.get(clean, []):
+                if mid not in excluded:
+                    msg_ids.add(mid)
+    elif season is not None and episode is not None:
+        for mid in _backed_up_ep_msg_ids.get((clean, season, episode), []):
+            if mid not in excluded:
+                msg_ids.add(mid)
+    elif season is not None:
+        if not is_replace:
+            state.backed_up_season_posters.discard((clean, season))
+        for ep_key in [k for k in _backed_up_ep_msg_ids if k[0] == clean and k[1] == season]:
+            for mid in _backed_up_ep_msg_ids.get(ep_key, []):
+                if mid not in excluded:
+                    msg_ids.add(mid)
+            if not is_replace:
+                _backed_up_ep_msg_ids.pop(ep_key, None)
+
+    backup_cid = int(config.BACKUP_CHAT_ID)
+    u_ent = None
+
+    if state.user_client and state.user_client.is_connected():
+        try:
+            u_ent = await utils.resolve_chat_for(state.user_client, backup_cid)
+            async for m in state.user_client.iter_messages(u_ent, search=clean, limit=250):
+                if m.id in excluded:
+                    continue
+                if _matches_backup_target(m.raw_text or "", clean, season=season, episode=episode):
+                    msg_ids.add(m.id)
+            if not msg_ids:
+                async for m in state.user_client.iter_messages(u_ent, limit=300):
+                    if m.id in excluded:
+                        continue
+                    if _matches_backup_target(m.raw_text or "", clean, season=season, episode=episode):
+                        msg_ids.add(m.id)
+        except Exception as exc:
+            if not msg_ids:
+                detail = getattr(exc, "detail", None) or str(exc)
+                return 0, f"{detail} (verifica que USER_SESSION_STRING sea miembro del canal {backup_cid})"
+    elif not msg_ids:
+        return 0, "user_client desconectado (no puedo buscar en el canal de respaldo)"
+
+    msg_ids.difference_update(excluded)
+    if not msg_ids:
+        return 0, None
+
+    deleter = state.backup_client if state.backup_client else state.client
+    ids_list = sorted(msg_ids)
+    deleted = 0
+    delete_err: str | None = None
+
+    try:
+        b_ent = await utils.resolve_chat_for(deleter, backup_cid)
+        for i in range(0, len(ids_list), 100):
+            chunk = ids_list[i : i + 100]
+            res = await utils.safe_tg_call(lambda c=chunk: deleter.delete_messages(b_ent, c))
+            pts = getattr(res, "pts_count", None)
+            if pts == 0 and state.user_client and state.user_client.is_connected():
+                if u_ent is None:
+                    u_ent = await utils.resolve_chat_for(state.user_client, backup_cid)
+                res_u = await utils.safe_tg_call(lambda c=chunk: state.user_client.delete_messages(u_ent, c))
+                deleted += getattr(res_u, "pts_count", 0) or len(chunk)
+            else:
+                deleted += len(chunk)
+    except Exception as exc:
+        if state.user_client and state.user_client.is_connected():
+            try:
+                if u_ent is None:
+                    u_ent = await utils.resolve_chat_for(state.user_client, backup_cid)
+                for i in range(0, len(ids_list), 100):
+                    chunk = ids_list[i : i + 100]
+                    await utils.safe_tg_call(lambda c=chunk: state.user_client.delete_messages(u_ent, c))
+                    deleted += len(chunk)
+            except Exception as exc2:
+                delete_err = str(exc2)
+        else:
+            delete_err = str(exc)
+
+    # Limpia de los registros en memoria los IDs que ya fueron eliminados
+    deleted_set = set(ids_list)
+    if clean in state.backed_up_msg_ids:
+        remaining = [mid for mid in state.backed_up_msg_ids[clean] if mid not in deleted_set]
+        if remaining:
+            state.backed_up_msg_ids[clean] = remaining
+        else:
+            state.backed_up_msg_ids.pop(clean, None)
+
+    if season is not None and episode is not None:
+        ep_key = (clean, season, episode)
+        if ep_key in _backed_up_ep_msg_ids:
+            rem_ep = [mid for mid in _backed_up_ep_msg_ids[ep_key] if mid not in deleted_set]
+            if rem_ep:
+                _backed_up_ep_msg_ids[ep_key] = rem_ep
+            else:
+                _backed_up_ep_msg_ids.pop(ep_key, None)
+
+    return deleted, delete_err
+
+
 async def send_to_backup(
     source_chat_id: int,
     source_msg_id: int,
@@ -17,6 +173,7 @@ async def send_to_backup(
     tier: str,
     season: int | None = None,
     episode: int | None = None,
+    replace_existing: bool = False,
 ) -> tuple[bool, str]:
     if not config.BACKUP_CHAT_ID:
         return False, "No configurado"
@@ -38,8 +195,18 @@ async def send_to_backup(
         imdb_id = (result.get("imdb_id") or "").lower()
         poster_url = (result.get("poster_url") or "").strip()
 
+        new_msg_ids: set[int] = set()
         season_key = (imdb_id, season) if (imdb_id and season is not None) else None
-        should_send_poster = (season_key is None) or (season_key not in state.backed_up_season_posters)
+
+        # Para películas siempre se envía la ficha nueva (y luego se borra la vieja si replace_existing=True).
+        # Para episodios reemplazados evitamos duplicar el póster de temporada si ya existía en U-Box.
+        if season_key is None:
+            should_send_poster = True
+        elif replace_existing:
+            should_send_poster = False
+            state.backed_up_season_posters.add(season_key)
+        else:
+            should_send_poster = season_key not in state.backed_up_season_posters
 
         if should_send_poster:
             header = f"🎬 **{title}**" + (f" ({year})" if year else "")
@@ -65,6 +232,7 @@ async def send_to_backup(
 
             if imdb_id and getattr(sent_p, "id", None):
                 state.backed_up_msg_ids.setdefault(imdb_id, []).append(sent_p.id)
+                new_msg_ids.add(sent_p.id)
 
             if season_key is not None:
                 state.backed_up_season_posters.add(season_key)
@@ -76,93 +244,31 @@ async def send_to_backup(
         )
         if imdb_id and getattr(sent_v, "id", None):
             state.backed_up_msg_ids.setdefault(imdb_id, []).append(sent_v.id)
-        print(f"[BACKUP OK] {title}{ep_part} copiado a {config.BACKUP_CHAT_ID}", flush=True)
-        return True, "Respaldado en canal secundario"
+            new_msg_ids.add(sent_v.id)
+            if season is not None and episode is not None:
+                _backed_up_ep_msg_ids.setdefault((imdb_id, season, episode), []).append(sent_v.id)
+
+        # Una vez confirmada la copia nueva, elimina la copia vieja si era un reemplazo
+        status_note = "OK"
+        if replace_existing and imdb_id:
+            del_cnt, del_err = await delete_from_backup(
+                imdb_id,
+                season=season,
+                episode=episode,
+                exclude_ids=new_msg_ids,
+            )
+            if del_err:
+                status_note = f"OK (aviso al borrar copia vieja: {del_err})"
+            elif del_cnt > 0:
+                status_note = f"OK — copia vieja borrada ({del_cnt} msg)"
+            else:
+                status_note = "OK (no se halló copia vieja para borrar)"
+
+        print(f"[BACKUP OK] {title}{ep_part} copiado a {config.BACKUP_CHAT_ID} ({status_note})", flush=True)
+        return True, status_note
     except Exception as exc:
         print(f"[BACKUP ERROR] {exc}", flush=True)
         return False, str(exc)
-
-
-def _matches_backup_target(raw_text: str, clean_imdb: str, season: int | None = None) -> bool:
-    low = (raw_text or "").lower()
-    if clean_imdb not in low:
-        return False
-    if season is None:
-        return True
-    s_tag = f"{season:02d}"
-    return bool(
-        re.search(rf"\btemporada\s+{season}\b", low)
-        or f"t{s_tag}e" in low
-        or f"s{s_tag}e" in low
-    )
-
-
-async def delete_from_backup(imdb_id: str, season: int | None = None) -> tuple[int, str | None]:
-    clean = (imdb_id or "").strip().lower()
-    if not config.BACKUP_CHAT_ID or not clean:
-        return 0, None
-
-    if season is None:
-        for key in [k for k in state.backed_up_season_posters if k[0] == clean]:
-            state.backed_up_season_posters.discard(key)
-        msg_ids: set[int] = set(state.backed_up_msg_ids.pop(clean, []))
-    else:
-        state.backed_up_season_posters.discard((clean, season))
-        msg_ids = set()
-
-    backup_cid = int(config.BACKUP_CHAT_ID)
-    u_ent = None
-
-    if state.user_client and state.user_client.is_connected():
-        try:
-            u_ent = await utils.resolve_chat_for(state.user_client, backup_cid)
-            async for m in state.user_client.iter_messages(u_ent, search=clean, limit=250):
-                if _matches_backup_target(m.raw_text or "", clean, season=season):
-                    msg_ids.add(m.id)
-            if not msg_ids:
-                async for m in state.user_client.iter_messages(u_ent, limit=300):
-                    if _matches_backup_target(m.raw_text or "", clean, season=season):
-                        msg_ids.add(m.id)
-        except Exception as exc:
-            if not msg_ids:
-                detail = getattr(exc, "detail", None) or str(exc)
-                return 0, f"{detail} (verifica que USER_SESSION_STRING sea miembro del canal {backup_cid})"
-    elif not msg_ids:
-        return 0, "user_client desconectado (no puedo buscar en el canal de respaldo)"
-
-    if not msg_ids:
-        return 0, None
-
-    deleter = state.backup_client if state.backup_client else state.client
-    ids_list = sorted(msg_ids)
-    deleted = 0
-    try:
-        b_ent = await utils.resolve_chat_for(deleter, backup_cid)
-        for i in range(0, len(ids_list), 100):
-            chunk = ids_list[i : i + 100]
-            res = await utils.safe_tg_call(lambda c=chunk: deleter.delete_messages(b_ent, c))
-            pts = getattr(res, "pts_count", None)
-            if pts == 0 and state.user_client and state.user_client.is_connected():
-                if u_ent is None:
-                    u_ent = await utils.resolve_chat_for(state.user_client, backup_cid)
-                res_u = await utils.safe_tg_call(lambda c=chunk: state.user_client.delete_messages(u_ent, c))
-                deleted += getattr(res_u, "pts_count", 0) or len(chunk)
-            else:
-                deleted += len(chunk)
-        return deleted, None
-    except Exception as exc:
-        if state.user_client and state.user_client.is_connected():
-            try:
-                if u_ent is None:
-                    u_ent = await utils.resolve_chat_for(state.user_client, backup_cid)
-                for i in range(0, len(ids_list), 100):
-                    chunk = ids_list[i : i + 100]
-                    await utils.safe_tg_call(lambda c=chunk: state.user_client.delete_messages(u_ent, c))
-                    deleted += len(chunk)
-                return deleted, None
-            except Exception as exc2:
-                return deleted, str(exc2)
-        return deleted, str(exc)
 
 
 # =========================================================
@@ -188,7 +294,8 @@ async def publish_payload_unlocked(chat_id: int, msg_id: int, meta: dict, tier: 
     if not result.get("ok"):
         return False, f"❌ **Error en U-Box ({status_code})**\n{result.get('error', 'Error desconocido')}"
 
-    state_label = "🆕 Nuevo en catálogo" if result.get("created") else "🔄 Actualizado (ya existía en U-Box)"
+    is_created = bool(result.get("created"))
+    state_label = "🆕 Nuevo en catálogo" if is_created else "🔄 Actualizado (ya existía en U-Box)"
     backup_line = ""
     if config.BACKUP_CHAT_ID:
         ok_bk, bk_msg = await send_to_backup(
@@ -198,8 +305,9 @@ async def publish_payload_unlocked(chat_id: int, msg_id: int, meta: dict, tier: 
             tier,
             season=payload.get("season"),
             episode=payload.get("episode"),
+            replace_existing=not is_created,
         )
-        backup_line = f"\n💾 Respaldo: {'✅ OK' if ok_bk else f'⚠️ {bk_msg}'}"
+        backup_line = f"\n💾 Respaldo: {'✅ ' + bk_msg if ok_bk else f'⚠️ {bk_msg}'}"
 
     return True, (
         f"✅ **Publicado en U-Box** ({state_label})\n"
