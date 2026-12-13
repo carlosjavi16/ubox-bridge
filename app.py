@@ -568,6 +568,7 @@ async def _delete_from_backup(imdb_id: str) -> tuple[int, str | None]:
 
     msg_ids: set[int] = set(backed_up_msg_ids.pop(clean, []))
     backup_cid = int(BACKUP_CHAT_ID)
+    u_ent = None
 
     if user_client and user_client.is_connected():
         try:
@@ -575,9 +576,15 @@ async def _delete_from_backup(imdb_id: str) -> tuple[int, str | None]:
             async for m in user_client.iter_messages(u_ent, search=clean, limit=200):
                 if clean in (m.raw_text or "").lower():
                     msg_ids.add(m.id)
+            if not msg_ids:
+                async for m in user_client.iter_messages(u_ent, limit=300):
+                    if clean in (m.raw_text or "").lower():
+                        msg_ids.add(m.id)
         except Exception as exc:
             if not msg_ids:
                 return 0, str(exc)
+    elif not msg_ids:
+        return 0, "user_client desconectado (no puedo buscar en el canal de respaldo)"
 
     if not msg_ids:
         return 0, None
@@ -589,13 +596,21 @@ async def _delete_from_backup(imdb_id: str) -> tuple[int, str | None]:
         b_ent = await _resolve_chat_for(deleter, backup_cid)
         for i in range(0, len(ids_list), 100):
             chunk = ids_list[i : i + 100]
-            await _safe_tg_call(lambda c=chunk: deleter.delete_messages(b_ent, c))
-            deleted += len(chunk)
+            res = await _safe_tg_call(lambda c=chunk: deleter.delete_messages(b_ent, c))
+            pts = getattr(res, "pts_count", None)
+            if pts == 0 and user_client and user_client.is_connected():
+                if u_ent is None:
+                    u_ent = await _resolve_chat_for(user_client, backup_cid)
+                res_u = await _safe_tg_call(lambda c=chunk: user_client.delete_messages(u_ent, c))
+                deleted += getattr(res_u, "pts_count", 0) or len(chunk)
+            else:
+                deleted += len(chunk)
         return deleted, None
     except Exception as exc:
         if user_client and user_client.is_connected():
             try:
-                u_ent = await _resolve_chat_for(user_client, backup_cid)
+                if u_ent is None:
+                    u_ent = await _resolve_chat_for(user_client, backup_cid)
                 for i in range(0, len(ids_list), 100):
                     chunk = ids_list[i : i + 100]
                     await _safe_tg_call(lambda c=chunk: user_client.delete_messages(u_ent, c))
@@ -3175,10 +3190,6 @@ def _register_control_handlers(bot_cli: TelegramClient):
                     return
 
                 await _run_imdb_search_flow(event, imdb_id=clean_imdb)
-                return
-
-            if not event.is_reply and state is None:
-                await _run_imdb_search_flow(event, imdb_id=None, manual_title=text)
                 return
 
         if text.startswith("/"):
