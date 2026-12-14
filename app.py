@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -66,6 +67,7 @@ async def lifespan(app: FastAPI):
         f"[BOOT] U-Box Stream Bridge iniciado ({active}/{len(state.stream_pool)} stream bots | metadatos: {meta_mode})",
         flush=True,
     )
+    asyncio.create_task(utils.warmup_configured_channels())
     yield
 
     if state.control_bot and state.control_bot.is_connected():

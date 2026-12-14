@@ -393,9 +393,61 @@ def post_delete_sync(payload: dict) -> tuple[int, dict]:
 
 
 # =========================================================
-# UTILIDADES TELETHON
+# UTILIDADES TELETHON Y AUTO-WARMUP DE CANALES PRIVADOS
 # =========================================================
-async def resolve_chat_for(tg_client: TelegramClient, chat_id: int):
+_warmup_lock = asyncio.Lock()
+_warmup_last_ts: dict[int, float] = {}
+_WARMUP_COOLDOWN_SECONDS = 15.0
+
+
+def get_bot_token_for(tg_client: TelegramClient) -> str | None:
+    for c, tok in state.stream_pool:
+        if c is tg_client:
+            return tok
+    if state.backup_client is not None and tg_client is state.backup_client:
+        return config.BACKUP_BOT_TOKEN or None
+    if state.control_bot is not None and tg_client is state.control_bot:
+        return config.CONTROL_BOT_TOKEN or None
+    return None
+
+
+def _all_bot_tokens(exclude_token: str | None = None) -> list[str]:
+    ordered: list[str] = []
+    seen: set[str] = set()
+    candidates = [
+        config.BOT_TOKEN,
+        *config.EXTRA_BOT_TOKENS,
+        config.BACKUP_BOT_TOKEN,
+        config.CONTROL_BOT_TOKEN,
+    ]
+    for tok in candidates:
+        tok = (tok or "").strip()
+        if not tok or tok in seen or (exclude_token and tok == exclude_token):
+            continue
+        seen.add(tok)
+        ordered.append(tok)
+    if exclude_token and exclude_token not in seen:
+        ordered.append(exclude_token)
+    return ordered
+
+
+def _bot_api_call_sync(bot_token: str, method: str, payload: dict) -> dict | None:
+    url = f"https://api.telegram.org/bot{bot_token}/{method}"
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        method="POST",
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return None
+
+
+async def _try_resolve_direct(tg_client: TelegramClient, chat_id: int):
     try:
         return await tg_client.get_input_entity(chat_id)
     except Exception:
@@ -431,6 +483,123 @@ async def resolve_chat_for(tg_client: TelegramClient, chat_id: int):
             return await tg_client.get_input_entity(chat_id)
         except Exception:
             pass
+
+    return None
+
+
+async def _wait_for_cached_entity(tg_client: TelegramClient | None, chat_id: int, timeout_s: float = 2.5):
+    if tg_client is None:
+        await asyncio.sleep(0.8)
+        return None
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        try:
+            return await tg_client.get_input_entity(chat_id)
+        except Exception:
+            await asyncio.sleep(0.25)
+    return None
+
+
+async def warm_channel_cache(chat_id: int, target_client: TelegramClient | None = None):
+    """
+    Fuerza a Telegram a entregar el Update del canal privado (con su access_hash)
+    a los bots con MemorySession enviando un ping silencioso y borrándolo al instante.
+    """
+    async with _warmup_lock:
+        if target_client is not None:
+            ent = await _try_resolve_direct(target_client, chat_id)
+            if ent is not None:
+                return ent
+
+        now = time.monotonic()
+        last = _warmup_last_ts.get(chat_id, 0.0)
+        if (now - last) < _WARMUP_COOLDOWN_SECONDS:
+            return await _wait_for_cached_entity(target_client, chat_id, timeout_s=1.0)
+        _warmup_last_ts[chat_id] = now
+
+        # 1) Si user_client está conectado y en el canal, un mensaje suyo se difunde a TODOS los bots del canal
+        if state.user_client and state.user_client.is_connected() and target_client is not state.user_client:
+            try:
+                u_ent = await _try_resolve_direct(state.user_client, chat_id)
+                if u_ent is not None:
+                    sent = await state.user_client.send_message(u_ent, "·", silent=True)
+                    try:
+                        ent = await _wait_for_cached_entity(target_client, chat_id, timeout_s=2.5)
+                        if ent is not None or target_client is None:
+                            print(f"[WARMUP] Canal {chat_id} cacheado vía user_client", flush=True)
+                            return ent
+                    finally:
+                        try:
+                            await state.user_client.delete_messages(u_ent, [sent.id])
+                        except Exception:
+                            pass
+            except Exception as exc:
+                print(f"[WARMUP] user_client no pudo calentar {chat_id}: {exc}", flush=True)
+
+        # 2) Fallback: Bot HTTP API (no requiere access_hash). Probamos primero tokens distintos al bot destino
+        own_token = get_bot_token_for(target_client) if target_client is not None else None
+        for tok in _all_bot_tokens(exclude_token=own_token):
+            res = await asyncio.to_thread(
+                _bot_api_call_sync,
+                tok,
+                "sendMessage",
+                {"chat_id": chat_id, "text": "·", "disable_notification": True},
+            )
+            if not res or not res.get("ok"):
+                continue
+            msg_id = (res.get("result") or {}).get("message_id")
+            try:
+                ent = await _wait_for_cached_entity(target_client, chat_id, timeout_s=2.5)
+                if ent is not None or target_client is None:
+                    print(f"[WARMUP] Canal {chat_id} cacheado vía Bot HTTP API", flush=True)
+                    return ent
+            finally:
+                if msg_id:
+                    await asyncio.to_thread(
+                        _bot_api_call_sync,
+                        tok,
+                        "deleteMessage",
+                        {"chat_id": chat_id, "message_id": msg_id},
+                    )
+        return None
+
+
+async def warmup_configured_channels():
+    """Precalienta en segundo plano el caché de entidades de los canales configurados al arrancar."""
+    await asyncio.sleep(1.0)
+    chat_ids: list[int] = []
+    seen: set[int] = set()
+    raw_ids = list(config.ALLOWED_CHAT_IDS)
+    if config.DEST_CHAT_ID:
+        raw_ids.append(str(config.DEST_CHAT_ID))
+    if config.BACKUP_CHAT_ID:
+        raw_ids.append(str(config.BACKUP_CHAT_ID))
+
+    for raw in raw_ids:
+        try:
+            cid = int(str(raw).strip())
+        except (TypeError, ValueError):
+            continue
+        if cid and cid not in seen:
+            seen.add(cid)
+            chat_ids.append(cid)
+
+    for cid in chat_ids:
+        try:
+            await warm_channel_cache(cid, target_client=state.client)
+        except Exception as exc:
+            print(f"[WARMUP] Error precalentando {cid}: {exc}", flush=True)
+
+
+async def resolve_chat_for(tg_client: TelegramClient, chat_id: int, allow_warmup: bool = True):
+    ent = await _try_resolve_direct(tg_client, chat_id)
+    if ent is not None:
+        return ent
+
+    if allow_warmup and tg_client is not state.user_client:
+        ent = await warm_channel_cache(chat_id, target_client=tg_client)
+        if ent is not None:
+            return ent
 
     raise HTTPException(
         status_code=404,

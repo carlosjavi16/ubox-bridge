@@ -275,7 +275,10 @@ async def _process_picked_movie_247(chat_id: int, chosen: dict, bundle: dict, ti
         else os.path.splitext(msg_src.file.name or f"video_{msg_src.id}")[0]
     )
     clean_imdb = utils.extract_clean_imdb(bundle.get("imdb_id"))
-    s_det, e_det = utils.parse_episode_info(msg_src.raw_text or "", msg_src.file.name or "", allow_leading_num=True)
+    if bundle.get("is_series"):
+        s_det, e_det = utils.parse_episode_info(msg_src.raw_text or "", msg_src.file.name or "", allow_leading_num=True)
+    else:
+        s_det, e_det = None, None
     ep_val = utils.format_ep_code(s_det, e_det)
 
     if utils.is_direct_compatible(msg_src):

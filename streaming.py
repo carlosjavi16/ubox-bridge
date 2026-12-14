@@ -343,7 +343,31 @@ async def stream_video(
         raise HTTPException(status_code=403, detail="Canal no autorizado")
 
     bot_idx, tg_client = state.next_stream_client()
-    msg = await get_cached_message(bot_idx, tg_client, chat_id, message_id)
+    msg = None
+    last_exc: Exception | None = None
+    tried: set[int] = set()
+    candidates = [(bot_idx, tg_client)] + [
+        (idx, c) for idx, (c, _) in enumerate(state.stream_pool) if c.is_connected() and idx != bot_idx
+    ]
+    for cand_idx, cand_client in candidates:
+        if cand_idx in tried:
+            continue
+        tried.add(cand_idx)
+        try:
+            msg = await get_cached_message(cand_idx, cand_client, chat_id, message_id)
+            bot_idx, tg_client = cand_idx, cand_client
+            break
+        except HTTPException as exc:
+            last_exc = exc
+            if exc.status_code != 404:
+                raise
+        except Exception as exc:
+            last_exc = exc
+
+    if msg is None:
+        if isinstance(last_exc, HTTPException):
+            raise last_exc
+        raise HTTPException(status_code=503, detail=f"No se pudo leer el video desde el pool: {last_exc}")
     file_size = msg.file.size
     mime_type = detect_mime_type(msg)
     range_header = request.headers.get("range")
