@@ -44,9 +44,22 @@ runtime: dict[str, float | int] = {
 publish_lock = asyncio.Lock()
 net_lock = asyncio.Lock()
 worker_lock = asyncio.Lock()
+iptv_check_lock = asyncio.Lock()
 
 message_cache: dict[tuple[int, int, int], tuple[object, float]] = {}
 metadata_cache: dict[str, tuple[dict, float]] = {}
+
+# =========================================================
+# ESTADO DEL MÓDULO IPTV
+# =========================================================
+iptv_check_state: dict[str, object] = {
+    "running": False,
+    "mode": "",
+    "started_at": 0.0,
+    "finished_at": 0.0,
+    "cancel_requested": False,
+    "last_summary": "",
+}
 
 # =========================================================
 # ESTADO DEL BRIDGE DEL CANAL DESTINO
