@@ -11,6 +11,7 @@ from telethon import Button, TelegramClient, events, utils as tg_utils
 
 import config
 import imdb_batch
+import iptv_engine
 import metadata_engine
 import publishing
 import search_engine
@@ -114,6 +115,289 @@ async def _run_cuevana_search_flow(event, query: str, imdb_id: str | None = None
         "\n".join(lines),
         buttons=[num_btns, [Button.inline("❌ Cancelar", data=f"cue_pick:{ctok}:cancel".encode())]],
     )
+
+
+# =========================================================
+# HELPERS DEL MÓDULO IPTV
+# =========================================================
+def _is_http_url(value: str) -> bool:
+    return (value or "").strip().lower().startswith(("http://", "https://"))
+
+
+def _parse_addpack_arg(raw_arg: str) -> dict | None:
+    text = (raw_arg or "").strip()
+    if not text:
+        return None
+
+    if "|" in text:
+        parts = [p.strip() for p in text.split("|") if p.strip()]
+        if len(parts) == 2 and _is_http_url(parts[1]):
+            return {"name": parts[0][:150], "default_category": "General", "m3u_url": parts[1][:1000]}
+        if len(parts) >= 3:
+            if _is_http_url(parts[2]):
+                return {"name": parts[0][:150], "default_category": parts[1][:100], "m3u_url": parts[2][:1000]}
+            if _is_http_url(parts[1]):
+                return {"name": parts[0][:150], "default_category": parts[2][:100], "m3u_url": parts[1][:1000]}
+        return None
+
+    tokens = text.split()
+    url_idx = next((i for i, tok in enumerate(tokens) if _is_http_url(tok)), None)
+    if url_idx is None:
+        return None
+    m3u_url = tokens[url_idx][:1000]
+    remaining = " ".join(tokens[:url_idx] + tokens[url_idx + 1 :]).strip()
+    if not remaining:
+        parsed = urllib.parse.urlparse(m3u_url)
+        remaining = (parsed.netloc or "Pack IPTV")[:150]
+    return {"name": remaining[:150], "default_category": "General", "m3u_url": m3u_url}
+
+
+def _parse_addcanal_arg(raw_arg: str) -> tuple[str, dict] | None:
+    text = (raw_arg or "").strip()
+    if not text:
+        return None
+
+    if "\n" in text or "#EXTINF" in text.upper():
+        return "bulk", {"text": text, "default_category": "General"}
+
+    if "|" in text:
+        parts = [p.strip() for p in text.split("|") if p.strip()]
+        if len(parts) == 2 and _is_http_url(parts[1]):
+            return "single", {
+                "name": parts[0][:150],
+                "category": "General",
+                "stream_url": parts[1][:1000],
+                "logo_url": "",
+            }
+        if len(parts) == 3:
+            if _is_http_url(parts[2]):
+                return "single", {
+                    "name": parts[0][:150],
+                    "category": parts[1][:100],
+                    "stream_url": parts[2][:1000],
+                    "logo_url": "",
+                }
+            if _is_http_url(parts[1]):
+                return "single", {
+                    "name": parts[0][:150],
+                    "category": parts[2][:100],
+                    "stream_url": parts[1][:1000],
+                    "logo_url": "",
+                }
+        if len(parts) >= 4 and _is_http_url(parts[2]):
+            return "single", {
+                "name": parts[0][:150],
+                "category": parts[1][:100],
+                "stream_url": parts[2][:1000],
+                "logo_url": parts[3][:500] if _is_http_url(parts[3]) else "",
+            }
+        return None
+
+    tokens = text.split()
+    url_idx = next((i for i, tok in enumerate(tokens) if _is_http_url(tok)), None)
+    if url_idx is None:
+        return None
+    stream_url = tokens[url_idx][:1000]
+    name = " ".join(tokens[:url_idx] + tokens[url_idx + 1 :]).strip()
+    if not name:
+        return None
+    return "single", {
+        "name": name[:150],
+        "category": "General",
+        "stream_url": stream_url,
+        "logo_url": "",
+    }
+
+
+def _build_delete_iptv_payload(action: str, raw_arg: str, url_field: str) -> dict | None:
+    arg = (raw_arg or "").strip()
+    if not arg:
+        return None
+    if arg.isdigit():
+        return {"action": action, "id": int(arg)}
+    if _is_http_url(arg):
+        return {"action": action, url_field: arg}
+    return {"action": action, "name": arg}
+
+
+async def _get_sender_label(event) -> str:
+    try:
+        sender = await event.get_sender()
+        if sender:
+            uname = getattr(sender, "username", None)
+            if uname:
+                return f"@{uname}"
+            fname = getattr(sender, "first_name", None)
+            if fname:
+                return str(fname)[:80]
+    except Exception:
+        pass
+    return "Telegram Bot"
+
+
+def _iptv_panel_buttons() -> list:
+    if state.iptv_check_state.get("running"):
+        return [[Button.inline("🛑 Detener verificación en curso", data=b"iptv:stop")]]
+    return [
+        [
+            Button.inline("🔍 Verificar (Incremental)", data=b"iptv:check:inc"),
+            Button.inline("♻️ Verificar Full", data=b"iptv:check:full"),
+        ],
+        [Button.inline("🗑️ Vaciar caché IPTV", data=b"iptv:clear:ask")],
+    ]
+
+
+async def _send_iptv_overview(bot_cli: TelegramClient, chat_id: int, reply_to_event=None):
+    code, data = await utils.post_iptv_async({"action": "list"}, timeout=45)
+    if code != 200 or not data.get("ok"):
+        err = data.get("error") or f"HTTP {code}"
+        txt = f"❌ Error consultando IPTV en Django (`{code}`): `{err}`"
+        if reply_to_event is not None:
+            await reply_to_event.reply(txt)
+        else:
+            await bot_cli.send_message(chat_id, txt)
+        return
+
+    packs = data.get("packs") or []
+    channels = data.get("channels") or []
+    cache = data.get("cache") or {}
+    stats = cache.get("stats") or {}
+
+    version = cache.get("version") or "sin caché"
+    cached_count = int(cache.get("cached_count") or 0)
+    web_ok = int(stats.get("web_ok") or 0)
+    apk_ok = int(stats.get("apk_ok") or 0)
+    updated_by = cache.get("updated_by") or "—"
+    updated_at = (cache.get("updated_at") or "")[:19].replace("T", " ") or "—"
+
+    lines = [
+        "📺 **Estado IPTV — Uneflix**\n",
+        "**Caché (`IPTVCache`):**",
+        f"• Versión: `{version}` | Canales: **{cached_count}** (Web OK: **{web_ok}** | APK OK: **{apk_ok}**)",
+        f"• Actualizado: `{updated_at}` por `{updated_by}`",
+    ]
+    if state.iptv_check_state.get("running"):
+        elapsed = int(time.monotonic() - float(state.iptv_check_state.get("started_at") or time.monotonic()))
+        lines.append(f"• 🔄 Verificación en curso (`{state.iptv_check_state.get('mode')}`, `{elapsed}s`)")
+    elif state.iptv_check_state.get("last_summary"):
+        lines.append(f"• Último check: `{state.iptv_check_state['last_summary']}`")
+
+    lines.append(f"\n📦 **Packs M3U ({len(packs)}):**")
+    if packs:
+        for p in packs:
+            icon = "✅" if p.get("is_active") else "⏸️"
+            lines.append(f"• `#{p['id']}` {icon} **{p['name']}** (`{p.get('default_category') or 'General'}`)")
+    else:
+        lines.append("• *(Sin packs configurados)*")
+
+    ch_lines = [
+        f"• `#{c['id']}` {'✅' if c.get('is_active') else '⏸️'} **{c['name']}** (`{c.get('category') or 'General'}`)"
+        for c in channels
+    ]
+
+    if len(ch_lines) <= 25:
+        lines.append(f"\n📡 **Canales individuales ({len(channels)}):**")
+        if ch_lines:
+            lines.extend(ch_lines)
+        else:
+            lines.append("• *(Sin canales individuales)*")
+        body = "\n".join(lines)
+        if reply_to_event is not None:
+            await reply_to_event.reply(body, buttons=_iptv_panel_buttons())
+        else:
+            await bot_cli.send_message(chat_id, body, buttons=_iptv_panel_buttons())
+    else:
+        lines.append(f"\n📡 **Canales individuales ({len(channels)}):** *(enviados en lista paginada abajo)*")
+        body = "\n".join(lines)
+        if reply_to_event is not None:
+            await reply_to_event.reply(body, buttons=_iptv_panel_buttons())
+        else:
+            await bot_cli.send_message(chat_id, body, buttons=_iptv_panel_buttons())
+        await utils.send_chunked_list(
+            bot_cli,
+            chat_id,
+            f"📡 **Canales individuales IPTV ({len(channels)}):**",
+            ch_lines,
+        )
+
+
+async def _launch_iptv_check(
+    bot_cli: TelegramClient,
+    chat_id: int,
+    full: bool,
+    updated_by: str,
+    reply_to_event=None,
+):
+    if state.iptv_check_lock.locked():
+        elapsed = int(time.monotonic() - float(state.iptv_check_state.get("started_at") or time.monotonic()))
+        msg = (
+            f"⏳ Ya hay una verificación IPTV en curso (`{state.iptv_check_state.get('mode')}`, `{elapsed}s`).\n"
+            "Usa `/checkiptv stop` si deseas cancelarla."
+        )
+        if reply_to_event is not None:
+            await reply_to_event.reply(msg, buttons=[[Button.inline("🛑 Detener verificación", data=b"iptv:stop")]])
+        else:
+            await bot_cli.send_message(chat_id, msg, buttons=[[Button.inline("🛑 Detener verificación", data=b"iptv:stop")]])
+        return
+
+    mode_txt = "FULL (desde cero)" if full else "INCREMENTAL (sin reescanear canales ya OK)"
+    init_txt = f"🚀 **Iniciando verificación IPTV — {mode_txt}...**"
+    stop_btns = [[Button.inline("🛑 Detener verificación", data=b"iptv:stop")]]
+
+    if reply_to_event is not None:
+        status_msg = await reply_to_event.reply(init_txt, buttons=stop_btns)
+    else:
+        status_msg = await bot_cli.send_message(chat_id, init_txt, buttons=stop_btns)
+
+    async def _runner():
+        last_sent = init_txt
+
+        async def _progress(txt: str):
+            nonlocal last_sent
+            if txt == last_sent:
+                return
+            last_sent = txt
+            try:
+                await status_msg.edit(txt, buttons=stop_btns)
+            except Exception:
+                pass
+
+        try:
+            res = await iptv_engine.run_iptv_check(
+                full=full,
+                updated_by=updated_by,
+                progress_cb=_progress,
+            )
+            if not res.get("ok"):
+                err = res.get("error") or "Error desconocido"
+                pack_errs = res.get("pack_errors") or []
+                extra = ("\n\n⚠️ **Errores en packs:**\n" + "\n".join(f"• `{e}`" for e in pack_errs[:5])) if pack_errs else ""
+                await status_msg.edit(f"❌ **Verificación IPTV detenida/fallida:**\n{err}{extra}")
+                return
+
+            pack_errs = res.get("pack_errors") or []
+            err_block = ""
+            if pack_errs:
+                err_block = "\n⚠️ **Packs con error:**\n" + "\n".join(f"• `{e}`" for e in pack_errs[:5])
+
+            final_txt = (
+                f"✅ **Verificación IPTV completada (`{res['mode']}`)** en `{res['elapsed_s']}s`\n\n"
+                f"• Versión `IPTVCache`: `{res['version']}`\n"
+                f"• Canales agrupados: **{res['total_channels']}** (señales válidas: **{res['streams_ok']}**)\n"
+                f"• Aptos **Web (HTTPS+CORS)**: **{res['web_ok']}** | **APK**: **{res['apk_ok']}**\n"
+                f"• Packs OK: `{res['packs_ok']}/{res['packs_total']}`\n"
+                f"• Streams en fuentes: `{res['candidates_total']}`\n"
+                f"• Reutilizados de caché: **{res['reused_cached']}** | Escaneados: **{res['scanned']}** | Caídos: **{res['failed']}**"
+                f"{err_block}"
+            )
+            await status_msg.edit(final_txt, buttons=_iptv_panel_buttons())
+        except Exception as exc:
+            try:
+                await status_msg.edit(f"❌ Error inesperado en `/checkiptv`: `{exc}`")
+            except Exception:
+                pass
+
+    asyncio.create_task(_runner())
 
 
 # =========================================================
@@ -704,6 +988,7 @@ def _control_menu_buttons(chat_id: int):
             Button.inline("🧹 Limpiar cola", data=b"act:clean"),
         ],
         [
+            Button.inline("📺 IPTV", data=b"act:iptv"),
             Button.inline("🗑️ Eliminar de Uneflix", data=b"act:delete"),
         ],
     ]
@@ -746,7 +1031,8 @@ def _control_help_text(chat_id: int) -> str:
         "• `/eliminar tt...` o `/eliminar tt... T2` borra de Uneflix y del canal de respaldo.\n\n"
         f"• Colab Worker: **{colab_lbl}** | Pendientes: `{pending_conv}`\n"
         f"• Metadatos: `{meta_lbl}` | Idioma: `{pref}` | Canales: `{len(state.SEARCH_CHANNELS)}`\n\n"
-        "**Comandos:** `/help` | `/buscar` | `/cuevana` | `/eliminar` | `/canales` | `/escanear` | `/pendientes` | `/idioma` | `/status` | `/testcanal` | `/limpiar`"
+        "**Comandos:** `/help` | `/buscar` | `/cuevana` | `/eliminar` | `/canales` | `/escanear` | `/pendientes` | `/idioma` | `/status` | `/testcanal` | `/limpiar`\n"
+        "**IPTV:** `/iptv` | `/addpack` | `/addcanal` | `/delpack` | `/delcanal` | `/checkiptv` (`/checkiptv full`)"
     )
 
 
@@ -1303,6 +1589,174 @@ def register_control_handlers(bot_cli: TelegramClient):
             return
         await event.reply(_control_help_text(event.chat_id), buttons=_control_menu_buttons(event.chat_id))
 
+    # =========================================================
+    # COMANDOS IPTV
+    # =========================================================
+    @bot_cli.on(events.NewMessage(pattern=r"^/iptv$"))
+    async def c_iptv(event):
+        if event.out or not utils.is_control_allowed(event.chat_id):
+            return
+        await _send_iptv_overview(bot_cli, event.chat_id, reply_to_event=event)
+
+    @bot_cli.on(events.NewMessage(pattern=r"^/addpack(?:\s+([\s\S]+))?$"))
+    async def c_addpack(event):
+        if event.out or not utils.is_control_allowed(event.chat_id):
+            return
+        arg = (event.pattern_match.group(1) or "").strip()
+        parsed = _parse_addpack_arg(arg)
+        if not parsed:
+            await event.reply(
+                "📦 **Uso de `/addpack`:**\n"
+                "• `/addpack Nombre | https://.../lista.m3u`\n"
+                "• `/addpack Nombre | Categoría | https://.../lista.m3u`\n"
+                "• `/addpack Nombre https://.../lista.m3u`"
+            )
+            return
+
+        payload = {"action": "add_pack", **parsed}
+        code, res = await utils.post_iptv_async(payload, timeout=45)
+        if code != 200 or not res.get("ok"):
+            await event.reply(f"❌ Error guardando pack (`{code}`): `{res.get('error') or 'fallo desconocido'}`")
+            return
+
+        pack = res.get("pack") or {}
+        verb = "agregado" if res.get("created") else "actualizado"
+        await event.reply(
+            f"✅ **Pack IPTV {verb}:** `#{pack.get('id')}` **{pack.get('name')}**\n"
+            f"• Categoría por defecto: `{parsed['default_category']}`\n"
+            f"• URL: `{pack.get('m3u_url')}`\n\n"
+            "👉 Ejecuta `/checkiptv` para verificar solo los canales nuevos y actualizar `IPTVCache`.",
+            buttons=[[Button.inline("🔍 Verificar ahora (Incremental)", data=b"iptv:check:inc")]],
+        )
+
+    @bot_cli.on(events.NewMessage(pattern=r"^/addcanal(?:\s+([\s\S]+))?$"))
+    async def c_addcanal(event):
+        if event.out or not utils.is_control_allowed(event.chat_id):
+            return
+        arg = (event.pattern_match.group(1) or "").strip()
+        parsed = _parse_addcanal_arg(arg)
+        if not parsed:
+            await event.reply(
+                "📡 **Uso de `/addcanal`:**\n"
+                "• `/addcanal Nombre | https://.../stream.m3u8`\n"
+                "• `/addcanal Nombre | Categoría | https://.../stream.m3u8`\n"
+                "• `/addcanal Nombre | Categoría | https://.../stream.m3u8 | https://.../logo.png`\n"
+                "• También puedes pegar varias líneas (`Nombre | URL` o bloques `#EXTINF`)."
+            )
+            return
+
+        kind, body = parsed
+        if kind == "bulk":
+            code, res = await utils.post_iptv_async({"action": "add_bulk", **body}, timeout=60)
+            if code != 200 or not res.get("ok"):
+                await event.reply(f"❌ Error guardando canales (`{code}`): `{res.get('error') or 'fallo desconocido'}`")
+                return
+            await event.reply(
+                f"✅ **Carga masiva completada:** `{res.get('created', 0)}` creados, `{res.get('updated', 0)}` actualizados.\n"
+                "👉 Ejecuta `/checkiptv` para incorporarlos a `IPTVCache`.",
+                buttons=[[Button.inline("🔍 Verificar ahora (Incremental)", data=b"iptv:check:inc")]],
+            )
+            return
+
+        code, res = await utils.post_iptv_async({"action": "add_channel", **body}, timeout=45)
+        if code != 200 or not res.get("ok"):
+            await event.reply(f"❌ Error guardando canal (`{code}`): `{res.get('error') or 'fallo desconocido'}`")
+            return
+
+        ch = res.get("channel") or {}
+        verb = "agregado" if res.get("created") else "actualizado"
+        await event.reply(
+            f"✅ **Canal IPTV {verb}:** `#{ch.get('id')}` **{ch.get('name')}** (`{ch.get('category')}`)\n"
+            "👉 Ejecuta `/checkiptv` para verificarlo y actualizar `IPTVCache`.",
+            buttons=[[Button.inline("🔍 Verificar ahora (Incremental)", data=b"iptv:check:inc")]],
+        )
+
+    @bot_cli.on(events.NewMessage(pattern=r"^/delpack(?:\s+(.+))?$"))
+    async def c_delpack(event):
+        if event.out or not utils.is_control_allowed(event.chat_id):
+            return
+        arg = (event.pattern_match.group(1) or "").strip()
+        payload = _build_delete_iptv_payload("delete_pack", arg, "m3u_url")
+        if not payload:
+            await event.reply("Usa `/delpack <ID | Nombre | URL>` (consulta los IDs con `/iptv`).")
+            return
+        code, res = await utils.post_iptv_async(payload, timeout=45)
+        if code != 200 or not res.get("ok"):
+            await event.reply(f"❌ No se pudo eliminar pack (`{code}`): `{res.get('error') or 'no encontrado'}`")
+            return
+        await event.reply(
+            f"🗑️ **Pack eliminado:** **{res.get('deleted')}**\n"
+            "👉 Ejecuta `/checkiptv` para refrescar `IPTVCache` sin los canales de ese pack.",
+            buttons=[[Button.inline("🔍 Actualizar caché", data=b"iptv:check:inc")]],
+        )
+
+    @bot_cli.on(events.NewMessage(pattern=r"^/delcanal(?:\s+(.+))?$"))
+    async def c_delcanal(event):
+        if event.out or not utils.is_control_allowed(event.chat_id):
+            return
+        arg = (event.pattern_match.group(1) or "").strip()
+        payload = _build_delete_iptv_payload("delete_channel", arg, "stream_url")
+        if not payload:
+            await event.reply("Usa `/delcanal <ID | Nombre | URL>` (consulta los IDs con `/iptv`).")
+            return
+        code, res = await utils.post_iptv_async(payload, timeout=45)
+        if code != 200 or not res.get("ok"):
+            await event.reply(f"❌ No se pudo eliminar canal (`{code}`): `{res.get('error') or 'no encontrado'}`")
+            return
+        await event.reply(
+            f"🗑️ **Canal eliminado:** **{res.get('deleted')}**\n"
+            "👉 Ejecuta `/checkiptv` para refrescar `IPTVCache`.",
+            buttons=[[Button.inline("🔍 Actualizar caché", data=b"iptv:check:inc")]],
+        )
+
+    @bot_cli.on(events.NewMessage(pattern=r"^/checkiptv(?:\s+(\S+))?$"))
+    async def c_checkiptv(event):
+        if event.out or not utils.is_control_allowed(event.chat_id):
+            return
+        arg = (event.pattern_match.group(1) or "").strip().lower()
+
+        if arg in ("stop", "cancel", "cancelar", "detener"):
+            if not state.iptv_check_state.get("running"):
+                await event.reply("ℹ️ No hay ninguna verificación IPTV en curso.")
+                return
+            state.iptv_check_state["cancel_requested"] = True
+            await event.reply("🛑 Cancelación solicitada. Deteniendo workers actuales sin tocar `IPTVCache`...")
+            return
+
+        if arg in ("clear", "limpiar", "vaciar"):
+            if state.iptv_check_lock.locked():
+                await event.reply("⚠️ Hay una verificación en curso. Detenla primero con `/checkiptv stop`.")
+                return
+            sender_lbl = await _get_sender_label(event)
+            code, res = await utils.post_iptv_async({"action": "clear_cache", "updated_by": sender_lbl}, timeout=45)
+            if code == 200 and res.get("ok"):
+                await event.reply("🧹 **`IPTVCache` vaciado.** La próxima ejecución de `/checkiptv` verificará todas las fuentes.")
+            else:
+                await event.reply(f"❌ Error vaciando caché (`{code}`): `{res.get('error') or 'fallo'}`")
+            return
+
+        if arg not in ("", "full"):
+            await event.reply(
+                "📺 **Uso de `/checkiptv`:**\n"
+                "• `/checkiptv` — Incremental (solo nuevos/caídos; conserva los ya OK)\n"
+                "• `/checkiptv full` — Reescanear todas las señales desde cero\n"
+                "• `/checkiptv stop` — Detener verificación en curso\n"
+                "• `/checkiptv clear` — Vaciar `IPTVCache`"
+            )
+            return
+
+        sender_lbl = await _get_sender_label(event)
+        await _launch_iptv_check(
+            bot_cli,
+            event.chat_id,
+            full=(arg == "full"),
+            updated_by=sender_lbl,
+            reply_to_event=event,
+        )
+
+    # =========================================================
+    # COMANDOS EXISTENTES DEL CENTRO DE CONTROL
+    # =========================================================
     @bot_cli.on(events.NewMessage(pattern=r"^/canales$"))
     async def c_channels(event):
         if event.out or not utils.is_control_allowed(event.chat_id):
@@ -1452,6 +1906,12 @@ def register_control_handlers(bot_cli: TelegramClient):
         active_stream = sum(1 for c, _ in state.stream_pool if c.is_connected())
         b_info = imdb_batch.current_info(event.chat_id)
         batch_line = f"\n• Lote IMDb activo: `{b_info[0]}/{b_info[1]}` (`{b_info[2]}`)" if b_info else ""
+        if state.iptv_check_state.get("running"):
+            iptv_line = f"\n• IPTV Check: 🔄 En curso (`{state.iptv_check_state.get('mode')}`)"
+        elif state.iptv_check_state.get("last_summary"):
+            iptv_line = f"\n• IPTV Check: `{state.iptv_check_state['last_summary']}`"
+        else:
+            iptv_line = "\n• IPTV Check: `sin ejecuciones en esta sesión`"
         await event.reply(
             "📡 **Estado del Centro de Control 24/7**\n"
             f"• Destino: `{config.DEST_CHAT_ID}`\n"
@@ -1460,6 +1920,7 @@ def register_control_handlers(bot_cli: TelegramClient):
             f"• Canales activos: `{len(state.SEARCH_CHANNELS)}` | Ignorados: `{len(state.IGNORED_CHANNELS)}`\n"
             f"• Colab Worker (MKV/AVI): **{colab_lbl}** | Pendientes: `{pending_conv}`\n"
             f"• Stream Pool: `{active_stream}/{len(state.stream_pool)}` bots | Idioma: `{pref}`"
+            f"{iptv_line}"
             f"{batch_line}"
         )
 
@@ -1516,6 +1977,62 @@ def register_control_handlers(bot_cli: TelegramClient):
         head = parts[0]
 
         try:
+            # --- Acciones IPTV ---
+            if head == "iptv" and len(parts) >= 2:
+                sub = parts[1]
+                if sub == "check" and len(parts) == 3:
+                    is_full = parts[2] == "full"
+                    await event.answer("Iniciando verificación...")
+                    sender_lbl = await _get_sender_label(event)
+                    await _launch_iptv_check(
+                        bot_cli,
+                        event.chat_id,
+                        full=is_full,
+                        updated_by=sender_lbl,
+                        reply_to_event=None,
+                    )
+                    return
+                if sub == "stop":
+                    if not state.iptv_check_state.get("running"):
+                        await event.answer("No hay verificación activa.", alert=True)
+                        return
+                    state.iptv_check_state["cancel_requested"] = True
+                    await event.answer("Cancelando verificación...")
+                    return
+                if sub == "clear" and len(parts) == 3:
+                    ans = parts[2]
+                    if ans == "ask":
+                        await event.answer()
+                        await bot_cli.send_message(
+                            event.chat_id,
+                            "⚠️ **¿Seguro que quieres vaciar `IPTVCache`?**\n"
+                            "La próxima verificación escaneará todas las fuentes desde cero.",
+                            buttons=[[
+                                Button.inline("🗑️ Sí, vaciar", data=b"iptv:clear:yes"),
+                                Button.inline("❌ Cancelar", data=b"iptv:clear:no"),
+                            ]],
+                        )
+                        return
+                    if ans == "no":
+                        await event.edit("❌ Operación cancelada.")
+                        await event.answer("Cancelado")
+                        return
+                    if ans == "yes":
+                        if state.iptv_check_lock.locked():
+                            await event.answer("Detén primero el check activo.", alert=True)
+                            return
+                        sender_lbl = await _get_sender_label(event)
+                        code, res = await utils.post_iptv_async(
+                            {"action": "clear_cache", "updated_by": sender_lbl}, timeout=45
+                        )
+                        if code == 200 and res.get("ok"):
+                            await event.edit("🧹 **`IPTVCache` vaciado correctamente.**")
+                            await event.answer("Caché vaciado")
+                        else:
+                            await event.edit(f"❌ Error vaciando caché (`{code}`): `{res.get('error') or 'fallo'}`")
+                            await event.answer("Error", alert=True)
+                        return
+
             # --- Control de Lote IMDb (detener / saltar faltante tras búsqueda manual) ---
             if head == "imdbbatch" and len(parts) >= 2:
                 sub = parts[1]
@@ -2160,6 +2677,9 @@ def register_control_handlers(bot_cli: TelegramClient):
                         f"Canales: {len(state.SEARCH_CHANNELS)} | Colab: {'ON' if state.worker_is_online() else 'OFF'} | Pendientes: {pending_conv}",
                         alert=True,
                     )
+                elif sub == "iptv":
+                    await event.answer("Consultando IPTV...")
+                    await _send_iptv_overview(bot_cli, event.chat_id, reply_to_event=None)
                 elif sub == "pending":
                     txt, btns = _render_pending_jobs_text()
                     await bot_cli.send_message(event.chat_id, txt, buttons=btns or None)
