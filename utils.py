@@ -356,10 +356,11 @@ async def send_chunked_list(tg_client: TelegramClient, entity, header: str, line
 # =========================================================
 # API U-BOX (DJANGO)
 # =========================================================
-def post_ubox_api_sync(path: str, payload: dict) -> tuple[int, dict]:
+def post_ubox_api_sync(path: str, payload: dict, timeout: int = 65) -> tuple[int, dict]:
     if not config.UBOX_API_URL:
         return 500, {"ok": False, "error": "Falta configurar UBOX_API_URL."}
-    url = f"{config.UBOX_API_URL}{path}"
+    base = config.UBOX_API_URL.rstrip("/")
+    url = f"{base}{path}"
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         url,
@@ -371,7 +372,7 @@ def post_ubox_api_sync(path: str, payload: dict) -> tuple[int, dict]:
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=65) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             body = json.loads(resp.read().decode("utf-8"))
             return resp.status, body
     except urllib.error.HTTPError as exc:
@@ -390,6 +391,14 @@ def post_ingest_sync(payload: dict) -> tuple[int, dict]:
 
 def post_delete_sync(payload: dict) -> tuple[int, dict]:
     return post_ubox_api_sync("/api/telegram-delete/", payload)
+
+
+def post_iptv_sync(payload: dict, timeout: int = 90) -> tuple[int, dict]:
+    return post_ubox_api_sync("/api/telegram-iptv/", payload, timeout=timeout)
+
+
+async def post_iptv_async(payload: dict, timeout: int = 90) -> tuple[int, dict]:
+    return await asyncio.to_thread(post_iptv_sync, payload, timeout)
 
 
 # =========================================================
